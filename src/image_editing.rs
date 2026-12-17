@@ -2456,8 +2456,8 @@ pub fn lossless_tx(p: &std::path::Path, transform: turbojpeg::Transform) -> anyh
     // apply the transformation
     let transformed_data = turbojpeg::transform(&transform, &jpeg_data)?;
 
-    // write the changed JPEG back to disk
-    std::fs::write(p, &transformed_data)?;
+    // write the changed JPEG back to disk, through a temporary file next to it
+    crate::ui::simple_edit::write_replacing(p, &transformed_data)?;
     crate::ui::simple_edit::restore_modified_time(p, modified);
     Ok(())
 }
@@ -2564,7 +2564,8 @@ pub fn lossless_jpeg_save(
         jpeg.encoder().write_to(&mut out)?;
         data = out;
     }
-    std::fs::write(dest, &data)?;
+    // 先寫暫存檔再換掉，寫到一半出錯原檔還在
+    crate::ui::simple_edit::write_replacing(dest, &data)?;
     Ok(())
 }
 

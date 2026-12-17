@@ -756,12 +756,17 @@ pub(crate) fn dark_panel<R>(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui) -> R
 
 /// Save an image to a path using encoding options and generate a thumbnail
 /// The EXIF data of the source file, the image was loaded from, goes into the saved file.
+/// 存檔。先寫到旁邊的暫存檔，EXIF 和修改時間弄好才換掉原檔，中途失敗原檔不動。
+/// EXIF 沒寫成時圖還是存了，回傳一句提醒，不算存檔失敗。
 fn save_with_encoding(
     image: &DynamicImage,
     path: &Path,
     source: Option<&Path>,
     encoders: &Vec<FileEncoder>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<String>> {
+    if image.width() == 0 || image.height() == 0 {
+        anyhow::bail!("沒有可以存的圖");
+    }
     let encoding_options = FileEncoder::matching_variant(path, encoders);
     // read before saving, the source may be the file that is overwritten
     let exif = source.and_then(raw_exif);
@@ -769,16 +774,25 @@ fn save_with_encoding(
     let modified = source
         .and_then(simple_edit::modified_time)
         .or_else(|| simple_edit::modified_time(path));
-    encoding_options.save(image, path)?;
+    let mut warning = None;
+    simple_edit::replace_file(path, |temp| {
+        encoding_options.save(image, temp)?;
+        if exif.is_some() {
+            if let Err(e) = fix_exif(temp, exif) {
+                error!("EXIF 沒寫進 {}：{e}", path.display());
+                warning = Some(format!("拍攝日期等 EXIF 沒寫進去：{e}"));
+            }
+        } else {
+            debug!("No raw exif");
+        }
+        simple_edit::restore_modified_time(temp, modified);
+        Ok(())
+    })?;
     debug!("Saved to {}", path.display());
-    if exif.is_some() {
-        fix_exif(path, exif)?;
-    } else {
-        debug!("No raw exif");
+    if let Err(e) = thumbnails::generate(path) {
+        debug!("No thumbnail for {}: {e}", path.display());
     }
-    simple_edit::restore_modified_time(path, modified);
-    thumbnails::generate(path)?;
-    Ok(())
+    Ok(warning)
 }
 
 pub fn open_popup(ctx: &egui::Context, id: Id) {

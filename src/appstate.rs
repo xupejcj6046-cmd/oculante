@@ -92,6 +92,10 @@ pub struct OculanteState {
     pub current_image: Option<std::sync::Arc<DynamicImage>>,
     /// The image shown is a frame of an animation that has more than one
     pub animated: bool,
+    /// 簡單編輯覆蓋存檔後重新讀這個檔，它的 .oculante 編輯已經存進檔案裡，不要再套一次
+    pub skip_saved_edits: Option<PathBuf>,
+    /// 按了「關閉圖片」，播放中的動畫也要停
+    pub close_requested: bool,
     pub settings_enabled: bool,
     /// Interactions affect a floating window first rather than what's under it, escape for example
     /// closes the window before any actions happen to contents below the window.
@@ -245,6 +249,8 @@ impl Default for OculanteState {
             mouse_delta: Default::default(),
             current_image: Default::default(),
             animated: false,
+            skip_saved_edits: None,
+            close_requested: false,
             current_path: Default::default(),
             settings_enabled: Default::default(),
             window_was_open: false,

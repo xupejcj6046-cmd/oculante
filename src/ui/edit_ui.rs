@@ -555,7 +555,7 @@ pub fn edit_ui(ui: &mut egui::Ui, state: &mut OculanteState) {
 
                     let modal = Modal::new(window_id::OVERWRITE, ui.ctx());
                     modal.show(overwrite_question(state.animated), |_|{
-                        _ = save_with_encoding(&state.edit_state.result_pixel_op, p, Some(p), &state.volatile_settings.encoding_options).map(|_| state.send_message_info("已存檔")).map_err(|e| state.send_message_err(&format!("存檔失敗：{e}")));
+                        _ = save_with_encoding(&state.edit_state.result_pixel_op, p, Some(p), &state.volatile_settings.encoding_options).map(|w| state.send_message_info(&w.map_or("已存檔".to_string(), |w| format!("已存檔，但{w}")))).map_err(|e| state.send_message_err(&format!("存檔失敗：{e}")));
                     });
 
                     // Any other format became a PNG under the old name: a GIF, a TIFF, a camera RAW file (#821)
@@ -568,7 +568,7 @@ pub fn edit_ui(ui: &mut egui::Ui, state: &mut OculanteState) {
                         if p.exists() {
                             modal.open();
                         } else {
-                            _ = save_with_encoding(&state.edit_state.result_pixel_op, p, Some(p), &state.volatile_settings.encoding_options).map(|_| state.send_message_info("已存檔")).map_err(|e| state.send_message_err(&format!("存檔失敗：{e}")));
+                            _ = save_with_encoding(&state.edit_state.result_pixel_op, p, Some(p), &state.volatile_settings.encoding_options).map(|w| state.send_message_info(&w.map_or("已存檔".to_string(), |w| format!("已存檔，但{w}")))).map_err(|e| state.send_message_err(&format!("存檔失敗：{e}")));
                         }
                     }
 

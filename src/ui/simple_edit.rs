@@ -397,14 +397,16 @@ pub fn lossless_plan(state: &OculanteState) -> Option<LosslessPlan> {
             _ => return None,
         }
     }
-    // 順序要跟預覽一樣：轉向、翻轉、裁切
+    // 順序要跟預覽一樣：轉向、翻轉、裁切，每種最多一個。進階面板可以放兩個
+    // 轉向或兩個裁切（第二個裁的是裁過的圖），計畫裝不下，就改走重新壓縮。
     let order: Vec<u8> = edit
         .image_op_stack
         .iter()
         .filter(|item| item.active)
+        .filter(|item| !matches!(item.operation, ImageOperation::Crop([0, 0, 0, 0])))
         .filter_map(|item| order_key(&item.operation))
         .collect();
-    if !order.is_sorted() {
+    if !order.windows(2).all(|w| w[0] < w[1]) {
         return None;
     }
     Some(plan)
@@ -429,6 +431,66 @@ pub fn restore_modified_time(path: &Path, time: Option<std::time::SystemTime>) {
     }
 }
 
+/// 原檔旁邊的暫存檔名，副檔名不變
+fn temp_path(dest: &Path) -> std::path::PathBuf {
+    let stem = dest
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let ext = dest
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+    dest.with_file_name(format!(".{stem}.oculante-{}{ext}", std::process::id()))
+}
+
+/// 檔案的建立時間，換掉檔案後放回去（Windows 的「建立日期」排序才不會跳）
+fn created_time(path: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.created()).ok()
+}
+
+#[cfg(windows)]
+fn restore_created_time(path: &Path, time: Option<std::time::SystemTime>) {
+    use std::os::windows::fs::FileTimesExt;
+    let Some(time) = time else {
+        return;
+    };
+    let result = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .and_then(|f| f.set_times(std::fs::FileTimes::new().set_created(time)));
+    if let Err(e) = result {
+        log::warn!("{} 的建立時間沒能放回去：{e}", path.display());
+    }
+}
+
+#[cfg(not(windows))]
+fn restore_created_time(_path: &Path, _time: Option<std::time::SystemTime>) {}
+
+/// 先寫到同一個資料夾的暫存檔，`write` 全部做完（EXIF、修改時間）才換掉 `dest`。
+/// 中途出錯時原檔不動，暫存檔刪掉。
+pub fn replace_file(
+    dest: &Path,
+    write: impl FnOnce(&Path) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let temp = temp_path(dest);
+    let created = created_time(dest);
+    let result = write(&temp).and_then(|_| {
+        restore_created_time(&temp, created);
+        std::fs::rename(&temp, dest)?;
+        Ok(())
+    });
+    if result.is_err() {
+        _ = std::fs::remove_file(&temp);
+    }
+    result
+}
+
+/// 把整個檔案內容寫到 `dest`，經過暫存檔
+pub fn write_replacing(dest: &Path, data: &[u8]) -> anyhow::Result<()> {
+    replace_file(dest, |temp| Ok(std::fs::write(temp, data)?))
+}
+
 /// 存一張編輯過的圖到 `dest`。能無損就無損，否則重新壓縮並帶上原檔的 EXIF。
 /// 修改時間沿用原檔的。回傳給使用者看的訊息。
 pub fn save_edited(
@@ -451,13 +513,20 @@ pub fn save_edited(
         crate::image_editing::lossless_jpeg_save(source, dest, plan)?;
         restore_modified_time(dest, time);
         _ = thumbnails::generate(dest);
-        return Ok(format!("已存成 {name}（JPEG 無損，畫質不變）"));
+        return Ok(format!("已存成 {name}（JPEG 沒有重新壓縮）"));
     }
     #[cfg(not(feature = "turbo"))]
     let _ = plan;
+    // 進階面板「暫時關掉所有編輯」時結果是空的，存下去檔案就毀了
+    if image.width() == 0 || image.height() == 0 {
+        anyhow::bail!("沒有可以存的圖（進階面板的「暫時關掉所有編輯」是不是勾著？）");
+    }
     // 修改時間也在這裡面放回去
-    super::save_with_encoding(image, dest, source, encoders)?;
-    Ok(format!("已存成 {name}"))
+    let warning = super::save_with_encoding(image, dest, source, encoders)?;
+    Ok(match warning {
+        Some(w) => format!("已存成 {name}，但{w}"),
+        None => format!("已存成 {name}"),
+    })
 }
 
 // ===== 面板 =====
@@ -797,8 +866,19 @@ fn save_section(ui: &mut Ui, state: &mut OculanteState, ctx: &egui::Context) {
     }) || state.edit_state.pixel_op_stack.iter().any(|item| item.active)
         || state.edit_state.paint_strokes.iter().any(|s| !s.is_empty());
     let cropping = state.edit_state.simple.cropping;
-    if cropping {
-        ui.label(RichText::new("先按「套用裁切」或「取消」再存檔").small());
+    // 拉框中、圖還在載入、進階面板暫時關掉所有編輯時都不能存
+    let not_ready = if cropping {
+        "先按「套用裁切」或「取消」再存檔"
+    } else if !state.is_loaded {
+        "圖還在載入"
+    } else if state.edit_state.skip_processing {
+        "進階面板的「暫時關掉所有編輯」勾著，先取消再存檔"
+    } else {
+        ""
+    };
+    let ready = not_ready.is_empty();
+    if !ready {
+        ui.label(RichText::new(not_ready).small());
     }
 
     let encoders = state.volatile_settings.encoding_options.clone();
@@ -806,7 +886,7 @@ fn save_section(ui: &mut Ui, state: &mut OculanteState, ctx: &egui::Context) {
         let jpeg_lossless = plan.is_some() && is_jpeg(&p);
         if has_edits && !cropping {
             let note = if jpeg_lossless {
-                "這次只有轉向、翻轉、裁切，JPEG 會無損存（畫質不變）。無損裁切會對齊 8～16 像素的格子，邊緣可能多留幾個像素。"
+                "這次只有轉向、翻轉、裁切，JPEG 不重新壓縮，畫質不變。JPEG 是 8～16 像素一格存的：寬高不是格子的倍數時，轉向或翻轉後右邊或下面最多少掉 15 像素；裁切的左上角會對齊格子，多留幾個像素。"
             } else if is_jpeg(&p) {
                 "JPEG 會重新壓縮一次。"
             } else {
@@ -819,27 +899,38 @@ fn save_section(ui: &mut Ui, state: &mut OculanteState, ctx: &egui::Context) {
 
         // 跟進階面板用同一個提問，開著時快速鍵不會換圖
         let modal = Modal::new(window_id::OVERWRITE, ctx);
-        modal.show(
-            "要覆蓋原檔嗎？拍攝日期等 EXIF 資料和檔案修改時間會保留。",
-            |_| {
-                let result = save_edited(
-                    &state.edit_state.result_pixel_op,
-                    Some(&p),
-                    &p,
-                    plan.as_ref(),
-                    &encoders,
-                );
-                match result {
-                    Ok(message) => {
-                        state.send_message_info(&message);
-                        // 檔案變了，重新讀進來，編輯清空
-                        state.edit_state = Default::default();
-                        state.reload();
-                    }
-                    Err(e) => state.send_message_err(&format!("存檔失敗：{e}")),
+        // 按下存檔時是哪個檔案：確認前換了圖或還在載入，就不存，免得拿舊圖蓋新檔
+        let asked_id = Id::new("simple_overwrite_path");
+        let question = if state.animated {
+            format!("{}拍攝日期等 EXIF 資料和檔案修改時間會保留。", overwrite_question(true))
+        } else {
+            "要覆蓋原檔嗎？拍攝日期等 EXIF 資料和檔案修改時間會保留。".to_string()
+        };
+        modal.show(question, |_| {
+            let asked = ctx.data(|d| d.get_temp::<PathBuf>(asked_id));
+            if asked.as_ref() != Some(&p) || !state.is_loaded {
+                state.send_message_err("圖已經換了，沒有存檔");
+                return;
+            }
+            let result = save_edited(
+                &state.edit_state.result_pixel_op,
+                Some(&p),
+                &p,
+                plan.as_ref(),
+                &encoders,
+            );
+            match result {
+                Ok(message) => {
+                    state.send_message_info(&message);
+                    // 檔案變了，重新讀進來，編輯清空。存過的 .oculante 編輯已經在檔案裡了，
+                    // 重新讀的時候不要再套一次
+                    state.edit_state = Default::default();
+                    state.skip_saved_edits = Some(p.clone());
+                    state.reload();
                 }
-            },
-        );
+                Err(e) => state.send_message_err(&format!("存檔失敗：{e}")),
+            }
+        });
 
         let writable = FileEncoder::for_path(&p, &encoders).is_some() || jpeg_lossless;
         let format = p
@@ -847,20 +938,27 @@ fn save_section(ui: &mut Ui, state: &mut OculanteState, ctx: &egui::Context) {
             .map(|e| e.to_string_lossy().to_uppercase())
             .unwrap_or_default();
         if ui
-            .add_enabled(writable && has_edits && !cropping, Button::new("存檔（覆蓋原檔）"))
+            .add_enabled(
+                writable && has_edits && ready,
+                Button::new("存檔（覆蓋原檔）"),
+            )
             .on_disabled_hover_text(if !writable {
                 format!("沒辦法寫入 {format} 檔，請用「另存新檔」")
+            } else if !ready {
+                not_ready.to_string()
             } else {
                 "還沒有編輯".to_string()
             })
             .clicked()
         {
+            ctx.data_mut(|d| d.insert_temp(asked_id, p.clone()));
             modal.open();
         }
     }
 
     let save_as = ui
-        .add_enabled(!cropping, Button::new("另存新檔…"))
+        .add_enabled(ready, Button::new("另存新檔…"))
+        .on_disabled_hover_text(not_ready)
         .clicked();
 
     // 系統的存檔視窗
@@ -1574,5 +1672,96 @@ mod tests {
         assert!(saved.height() <= original.width() && saved.height() + 16 > original.width());
         _ = std::fs::remove_file(&source);
         _ = std::fs::remove_file(&dest);
+    }
+
+    /// 進階面板放了兩個轉向或兩個裁切，無損計畫只裝得下一個，要改走重新壓縮。
+    /// 進階面板自動放的空裁切不算。
+    #[test]
+    fn two_turns_or_two_crops_are_not_lossless() {
+        let mut state = OculanteState::default();
+        state.edit_state.image_op_stack = stack_of(&[
+            ImageOperation::Rotate(90),
+            ImageOperation::Rotate(90),
+        ]);
+        assert_eq!(lossless_plan(&state), None);
+        state.edit_state.image_op_stack = stack_of(&[
+            ImageOperation::Crop([1000, 0, 0, 0]),
+            ImageOperation::Crop([1000, 0, 0, 0]),
+        ]);
+        assert_eq!(lossless_plan(&state), None);
+        state.edit_state.image_op_stack = stack_of(&[
+            ImageOperation::Crop([0, 0, 0, 0]),
+            ImageOperation::Rotate(90),
+            ImageOperation::Crop([1000, 0, 0, 0]),
+        ]);
+        assert_eq!(lossless_plan(&state).is_some(), cfg!(feature = "turbo"));
+    }
+
+    /// 轉 90 度後拉框：畫面用的是轉過的寬高，原比例的框照轉過的圖的比例
+    #[test]
+    fn a_box_drawn_after_a_turn_uses_the_turned_size() {
+        let original = DynamicImage::new_rgba8(400, 300);
+        let mut stack = vec![];
+        let mut simple = SimpleEdit::default();
+        rotate(&mut stack, &mut simple, true);
+        let mut result = original.clone();
+        for item in &stack {
+            item.operation.process_image(&mut result).unwrap();
+        }
+        let dims = crate::utils::shown_dimensions(Some(&original), &result, false).unwrap();
+        assert_eq!(dims, (300, 400));
+        // 動畫的格子不套編輯，用原圖
+        assert_eq!(
+            crate::utils::shown_dimensions(Some(&original), &result, true),
+            Some((400, 300))
+        );
+        let size = (dims.0 as f32, dims.1 as f32);
+        let ratio = CropAspect::Original.ratio(size, false);
+        let r = drag_rect(pos2(0., 0.), pos2(1., 1.), ratio, size);
+        let (w, h) = (r.width() * size.0, r.height() * size.1);
+        assert!((w / h - 0.75).abs() < 0.01, "{w}x{h}");
+    }
+
+    /// 結果是空的（進階面板暫時關掉所有編輯）時不存，原檔一個位元組都不動
+    #[test]
+    fn an_empty_result_is_not_saved_over_the_file() {
+        let dest = std::env::temp_dir().join("oculante_test_empty_result.png");
+        std::fs::copy("res/tests/test.png", &dest).unwrap();
+        let before = std::fs::read(&dest).unwrap();
+        let result = save_edited(
+            &DynamicImage::default(),
+            Some(&dest),
+            &dest,
+            None,
+            &FileEncoder::all(),
+        );
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), before);
+        _ = std::fs::remove_file(&dest);
+    }
+
+    /// 寫到一半出錯，原檔不動、暫存檔不留；成功時建立時間跟原檔一樣
+    #[test]
+    fn a_failed_save_leaves_the_file_as_it_was() {
+        let dir = std::env::temp_dir().join("oculante_test_replace");
+        _ = std::fs::create_dir_all(&dir);
+        let dest = dir.join("a.jpg");
+        std::fs::write(&dest, b"original").unwrap();
+        let created = created_time(&dest);
+        let result = replace_file(&dest, |temp| {
+            std::fs::write(temp, b"half")?;
+            anyhow::bail!("disk full")
+        });
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"original");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+
+        write_replacing(&dest, b"new").unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new");
+        if cfg!(windows) {
+            assert_eq!(created_time(&dest), created);
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -857,10 +857,18 @@ pub fn delete_file(state: &mut OculanteState) {
 
         // The image stays when the file is still there
         if let Err(e) = deleted {
-            state.send_message_err(&format!("沒能把 {name} 移到資源回收筒：{e}"));
+            state.send_message_err(&if DELETE_TO_TRASH {
+                format!("沒能把 {name} 移到資源回收筒：{e}")
+            } else {
+                format!("沒能刪除 {name}：{e}")
+            });
             return;
         }
-        state.send_message_info(&format!("已把 {name} 移到資源回收筒"));
+        if DELETE_TO_TRASH {
+            state.send_message_info(&format!("已把 {name} 移到資源回收筒"));
+        } else {
+            state.send_message_info(&format!("已刪除 {name}"));
+        }
         // remove from cache so we don't suceed to load it agaim
         state.player.cache.remove(&p);
     }
@@ -1161,6 +1169,19 @@ pub fn first_image(state: &mut OculanteState) {
     }
 }
 
+/// 畫面上那張圖的大小：有編輯結果就是結果（動畫的格子不套編輯），否則是原圖
+pub fn shown_dimensions(
+    current: Option<&DynamicImage>,
+    edit_result: &DynamicImage,
+    animation: bool,
+) -> Option<(u32, u32)> {
+    if edit_result.width() > 0 && !animation {
+        Some(edit_result.dimensions())
+    } else {
+        current.map(|img| img.dimensions())
+    }
+}
+
 /// 關閉目前的圖片，畫面清空。不刪檔案，也不關程式。
 pub fn close_image(state: &mut OculanteState) {
     state.player.stop();
@@ -1172,6 +1193,7 @@ pub fn close_image(state: &mut OculanteState) {
     state.sequence = None;
     state.animated = false;
     state.is_loaded = true;
+    state.close_requested = true;
 }
 
 /// clear the current image
@@ -1421,7 +1443,7 @@ pub fn raw_exif(path: &Path) -> Option<Bytes> {
 }
 
 pub fn fix_exif(p: &Path, exif: Option<Bytes>) -> Result<()> {
-    use std::fs::{self, File};
+    use std::fs;
     let input = fs::read(p)?;
     let mut dynimage = DynImage::from_bytes(input.into())?.context("Unsupported EXIF format")?;
     // A JPEG holds it in one segment of up to 64 KB, img-parts panics on more
@@ -1430,8 +1452,10 @@ pub fn fix_exif(p: &Path, exif: Option<Bytes>) -> Result<()> {
         return Ok(());
     }
     dynimage.set_exif(exif);
-    let output = File::create(p)?;
-    dynimage.encoder().write_to(output)?;
+    // 先在記憶體裡做好再寫，寫失敗才不會把圖弄壞一半
+    let mut output = Vec::new();
+    dynimage.encoder().write_to(&mut output)?;
+    fs::write(p, output)?;
     Ok(())
 }
 

@@ -6,7 +6,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use egui::{Align, FontData, FontDefinitions, FontFamily, Id};
-use image::GenericImageView;
 use image::math::Rect;
 use log::{debug, info};
 use nalgebra::Vector2;
@@ -68,6 +67,11 @@ pub struct OculanteApp {
     fit_window: bool,
     /// 上次看到的螢幕大小，變了就再檢查
     last_monitor_size: Option<egui::Vec2>,
+    /// 換螢幕後視窗停在哪裡、從什麼時候開始沒動：用系統標題列拖的時候 egui 看不到
+    /// 滑鼠按著，要等視窗停穩才夾回，拖到一半不會跳
+    window_settled: Option<(egui::Pos2, Instant)>,
+    /// 開程式那次不用等停穩
+    window_fitted_once: bool,
     /// Fonts of the system for scripts the built-in fonts do not cover
     system_fonts: SystemFonts,
     /// The version of the image and its edits the numbers of the info panel were
@@ -197,6 +201,8 @@ impl OculanteApp {
             last_file_check: Instant::now(),
             fit_window: true,
             last_monitor_size: None,
+            window_settled: None,
+            window_fitted_once: false,
             system_fonts: SystemFonts::Loaded,
             info_requested: None,
             info_running: None,
@@ -601,14 +607,22 @@ impl OculanteApp {
             self.state.edit_state.result_image_op = Default::default();
             self.state.edit_state.stroke_drawing = Default::default();
             self.state.edit_state.annotate.new_image();
+            // 拉框拉到一半換圖：先把暫停的裁切、調大小放回去，不然開著「換圖保留編輯」時
+            // 它們會一直關著
+            if self.state.edit_state.simple.cropping {
+                crate::ui::simple_edit::finish_crop(&mut self.state, false);
+            }
             if !self.state.persistent_settings.keep_edits {
                 self.state.edit_state = Default::default();
             }
             // 拉到一半的裁切框屬於上一張圖
             self.state.edit_state.simple = Default::default();
             self.state.edit_state.block_panning = false;
-            // Edits saved for this image or its folder take over
+            // Edits saved for this image or its folder take over. Not right after the
+            // simple panel saved over the file: they are in its pixels already.
+            let just_saved = self.state.skip_saved_edits.take();
             if let Some(path) = &self.state.current_path
+                && just_saved.as_ref() != Some(path)
                 && let Some(saved) = crate::image_editing::saved_edits(path)
             {
                 match saved {
@@ -781,6 +795,11 @@ impl eframe::App for OculanteApp {
         self.process_texture_channel(ctx);
         self.process_messages();
 
+        // 關閉圖片時播放中的動畫也停掉，不然下一格又把圖放回畫面
+        if std::mem::take(&mut self.state.close_requested) {
+            self.animation = None;
+        }
+
         // Show the next frame of an animation when it is due, and come back for the one after
         if let Some(animation) = &mut self.animation {
             let now = Instant::now();
@@ -883,12 +902,12 @@ impl eframe::App for OculanteApp {
         self.state.mouse_delta = new_cursor - self.state.cursor;
         self.state.cursor = new_cursor;
 
-        if let Some(dims) = self
-            .state
-            .current_image
-            .as_ref()
-            .map(|img| img.dimensions())
-        {
+        // 畫面上是編輯結果就用它的大小（轉向後寬高對調），跟上傳貼圖時選的同一張
+        if let Some(dims) = crate::utils::shown_dimensions(
+            self.state.current_image.as_deref(),
+            &self.state.edit_state.result_pixel_op,
+            self.animation.is_some(),
+        ) {
             self.state.image_geometry.dimensions = dims;
         }
 
@@ -1586,6 +1605,10 @@ impl OculanteApp {
     /// 視窗要完整在目前螢幕扣掉工作列的範圍裡：開程式時，和換螢幕、改解析度之後。
     /// 使用者正在拖的時候不動它，放開再檢查。最大化、全螢幕、縮到最小時不管。
     fn keep_window_on_screen(&mut self, ctx: &egui::Context) {
+        // 只有 Windows 拿得到工作列的範圍；Wayland 也不給視窗位置，別的系統不管
+        if !cfg!(windows) {
+            return;
+        }
         let (outer, inner, monitor, maximized, fullscreen, minimized, any_down) = ctx.input(|i| {
             let v = i.viewport();
             (
@@ -1601,6 +1624,7 @@ impl OculanteApp {
         if monitor.is_some() && monitor != self.last_monitor_size {
             if self.last_monitor_size.is_some() {
                 self.fit_window = true;
+                self.window_settled = None;
             }
             self.last_monitor_size = monitor;
         }
@@ -1609,14 +1633,34 @@ impl OculanteApp {
         }
         if maximized == Some(true) || fullscreen == Some(true) || minimized == Some(true) {
             self.fit_window = false;
+            self.window_fitted_once = true;
             return;
         }
         let (Some(outer), Some(inner)) = (outer, inner) else {
-            // 視窗還沒出來，下一格再看
-            ctx.request_repaint();
+            // 視窗還沒出來，等一下再看
+            ctx.request_repaint_after(Duration::from_millis(100));
             return;
         };
+        if self.window_fitted_once {
+            const SETTLE: Duration = Duration::from_millis(500);
+            match self.window_settled {
+                Some((pos, since)) if pos == outer.min => {
+                    let still = since.elapsed();
+                    if still < SETTLE {
+                        ctx.request_repaint_after(SETTLE - still);
+                        return;
+                    }
+                }
+                _ => {
+                    self.window_settled = Some((outer.min, Instant::now()));
+                    ctx.request_repaint_after(SETTLE);
+                    return;
+                }
+            }
+        }
         self.fit_window = false;
+        self.window_fitted_once = true;
+        self.window_settled = None;
         let ppp = ctx.pixels_per_point();
         let center = outer.center();
         let Some([l, t, r, b]) =
