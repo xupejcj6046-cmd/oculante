@@ -817,7 +817,7 @@ fn save_section(ui: &mut Ui, state: &mut OculanteState, ctx: &egui::Context) {
             }
         }
 
-        // 跟進階面板用同一個提問，開著時快捷鍵不會換圖
+        // 跟進階面板用同一個提問，開著時快速鍵不會換圖
         let modal = Modal::new(window_id::OVERWRITE, ctx);
         modal.show(
             "要覆蓋原檔嗎？拍攝日期等 EXIF 資料和檔案修改時間會保留。",
@@ -1488,5 +1488,91 @@ mod tests {
         }
         state.edit_state.pixel_op_stack = stack_of(&[ImageOperation::Brightness(10)]);
         assert_eq!(lossless_plan(&state), None);
+    }
+
+    fn mean_diff(a: &image::RgbImage, b: &image::RgbImage) -> f64 {
+        let sum: u64 = a
+            .as_raw()
+            .iter()
+            .zip(b.as_raw())
+            .map(|(x, y)| x.abs_diff(*y) as u64)
+            .sum();
+        sum as f64 / a.as_raw().len() as f64
+    }
+
+    /// JPEG 無損裁切用的就是拉好的框：大小、位置、內容都對，修改時間放得回去
+    #[cfg(feature = "turbo")]
+    #[test]
+    fn a_drawn_box_is_cut_losslessly_from_a_jpeg() {
+        let source = Path::new("res/tests/moss.jpg");
+        let dest = std::env::temp_dir().join("oculante_test_lossless_box.jpg");
+        // 框的左、上、右、下邊距，單位萬分之一，跟拉框存進清單的一樣
+        let margins = [1000, 2000, 3000, 500];
+        let plan = LosslessPlan {
+            rotation: 0,
+            flip: false,
+            crop: Some(margins),
+        };
+        crate::image_editing::lossless_jpeg_save(source, &dest, &plan).unwrap();
+        let time = modified_time(source);
+        restore_modified_time(&dest, time);
+        assert_eq!(modified_time(&dest), time);
+
+        let bytes = std::fs::read(source).unwrap();
+        let header = turbojpeg::Decompressor::new()
+            .unwrap()
+            .read_header(&bytes)
+            .unwrap();
+        let (mw, mh) = (
+            header.subsamp.mcu_width() as u32,
+            header.subsamp.mcu_height() as u32,
+        );
+        let original = image::open(source).unwrap();
+        let saved = image::open(&dest).unwrap();
+        let [x, y, w, h] = crate::image_editing::cropped_range(
+            &margins,
+            &(original.width(), original.height()),
+        );
+        // 左上角往左上對齊格子，右下角就是框的右下角
+        let (ax, ay) = (x / mw * mw, y / mh * mh);
+        assert_eq!((saved.width(), saved.height()), (w + x - ax, h + y - ay));
+        let expected = original
+            .crop_imm(ax, ay, saved.width(), saved.height())
+            .to_rgb8();
+        let diff = mean_diff(&expected, &saved.to_rgb8());
+        assert!(diff < 2., "內容跟原圖同一塊差了 {diff}");
+        _ = std::fs::remove_file(&dest);
+    }
+
+    /// EXIF 寫著要轉 90 度的照片：存出來先轉正、拿掉方向，再照框裁
+    #[cfg(feature = "turbo")]
+    #[test]
+    fn a_photo_turned_by_exif_is_saved_upright() {
+        use img_parts::ImageEXIF;
+        let dir = std::env::temp_dir();
+        let source = dir.join("oculante_test_exif6.jpg");
+        let dest = dir.join("oculante_test_exif6_out.jpg");
+        let bytes = std::fs::read("res/tests/moss.jpg").unwrap();
+        let mut jpeg = img_parts::jpeg::Jpeg::from_bytes(bytes.into()).unwrap();
+        jpeg.set_exif(Some(crate::tests::exif_with_orientation(6).into()));
+        let mut data = Vec::new();
+        jpeg.encoder().write_to(&mut data).unwrap();
+        std::fs::write(&source, &data).unwrap();
+
+        let plan = LosslessPlan {
+            rotation: 0,
+            flip: false,
+            crop: None,
+        };
+        crate::image_editing::lossless_jpeg_save(&source, &dest, &plan).unwrap();
+        let out = std::fs::read(&dest).unwrap();
+        assert!(crate::image_editing::jpeg_orientation(&out) <= 1);
+        let original = image::open("res/tests/moss.jpg").unwrap();
+        let saved = image::open(&dest).unwrap();
+        // 轉了 90 度：寬高對調（不完整的格子會丟掉幾個像素）
+        assert!(saved.width() <= original.height() && saved.width() + 16 > original.height());
+        assert!(saved.height() <= original.width() && saved.height() + 16 > original.width());
+        _ = std::fs::remove_file(&source);
+        _ = std::fs::remove_file(&dest);
     }
 }

@@ -38,7 +38,7 @@ pub fn browse_modal<F: FnMut(&PathBuf)>(
     // Escape closes a list that is open in the dialog, not the dialog
     let popup_was_open = egui::Popup::is_any_open(ctx);
 
-    egui::Window::new(if save { "另存新檔" } else { "開啟圖片" })
+    egui::Window::new(if save { "儲存" } else { "開啟" })
         .collapsible(false)
         .open(&mut open)
         .resizable(true)
@@ -306,7 +306,7 @@ pub fn browse<F: FnMut(&PathBuf)>(
             let ancestor_stem = ancestor
                 .file_name()
                 .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or("本機".to_string());
+                .unwrap_or("電腦".to_string());
             let ancestor_len = ancestor_stem.len() as f32 * 11.5
                 + ui.spacing().button_padding.x * 2.
                 + ui.spacing().item_spacing.x * 2.;
@@ -355,7 +355,7 @@ pub fn browse<F: FnMut(&PathBuf)>(
                 let label = c
                     .file_name()
                     .map(|f| f.to_string_lossy().to_string())
-                    .unwrap_or("本機".into());
+                    .unwrap_or("電腦".into());
                 if ui
                     .styled_selectable_label(current_dir == c, format!("{label}  {CARET_RIGHT}"))
                     .clicked()
@@ -462,7 +462,7 @@ pub fn browse<F: FnMut(&PathBuf)>(
                                 settings.folder_bookmarks.remove(folder);
                             }
                         }
-                        res.on_hover_text("按右鍵或 d 鍵刪除");
+                        res.on_hover_text("按右鍵或 d 刪除！");
                     }
 
                     ui.vertical_centered_justified(|ui| {

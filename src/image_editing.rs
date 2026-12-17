@@ -111,7 +111,7 @@ impl LegacyEditState {
 pub fn saved_edits(image_path: &Path) -> Option<Result<(EditState, &'static str), String>> {
     let own = image_path.with_extension("oculante");
     if own.is_file() {
-        let loaded = "已載入這張圖存過的編輯。";
+        let loaded = "已載入這張圖片的編輯紀錄。";
         let text = match std::fs::read_to_string(&own) {
             Ok(text) => text,
             Err(e) => return Some(Err(format!("沒能載入存過的編輯：{e}"))),
@@ -127,7 +127,7 @@ pub fn saved_edits(image_path: &Path) -> Option<Result<(EditState, &'static str)
             }
             return Some(Ok((edit_state, loaded)));
         }
-        return Some(Err("沒能載入存過的編輯。".into()));
+        return Some(Err("無法載入編輯紀錄。".into()));
     }
     let folder = image_path.parent()?.join(".oculante");
     let edit_state =
@@ -354,20 +354,20 @@ impl MeasureShape {
 impl fmt::Display for ImageOperation {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match *self {
-            Self::ColorConverter(_) => write!(f, "色彩類型"),
+            Self::ColorConverter(_) => write!(f, "色彩格式"),
             Self::Brightness(_) => write!(f, "亮度"),
-            Self::Slice(..) => write!(f, "亮度切片"),
+            Self::Slice(..) => write!(f, "色階切片"),
             Self::Noise { .. } => write!(f, "雜訊"),
-            Self::Desaturate(_) => write!(f, "降低飽和度"),
+            Self::Desaturate(_) => write!(f, "去飽和"),
             Self::Posterize(_) => write!(f, "色調分離"),
             Self::Contrast(_) => write!(f, "對比"),
             Self::Exposure(_) => write!(f, "曝光"),
             Self::Levels(_) => write!(f, "色階"),
             Self::Curves(_) => write!(f, "曲線"),
-            Self::Equalize(_) => write!(f, "等化"),
-            Self::Mult(_) => write!(f, "乘上顏色"),
-            Self::Add(_) => write!(f, "加上顏色"),
-            Self::Fill(_) => write!(f, "填滿顏色"),
+            Self::Equalize(_) => write!(f, "均衡化"),
+            Self::Mult(_) => write!(f, "色彩相乘"),
+            Self::Add(_) => write!(f, "色彩相加"),
+            Self::Fill(_) => write!(f, "填色"),
             Self::Blur(_) => write!(f, "模糊"),
             Self::Crop(_) => write!(f, "裁切"),
             Self::CropPerspective { .. } => write!(f, "透視裁切"),
@@ -375,16 +375,16 @@ impl fmt::Display for ImageOperation {
             Self::Flip(_) => write!(f, "翻轉"),
             Self::Rotate(_) => write!(f, "旋轉"),
             Self::Invert => write!(f, "負片"),
-            Self::ChannelSwap(_) => write!(f, "複製色版"),
+            Self::ChannelSwap(_) => write!(f, "色版複製"),
             Self::HSV(_) => write!(f, "色相／飽和度／亮度"),
-            Self::ChromaticAberration(_) => write!(f, "色散"),
+            Self::ChromaticAberration(_) => write!(f, "色差"),
             Self::Resize { .. } => write!(f, "調整大小"),
             Self::GradientMap { .. } => write!(f, "漸層對應"),
             Self::Expression(_) => write!(f, "運算式"),
             Self::MMult => write!(f, "乘上透明度"),
-            Self::ScaleImageMinMax => write!(f, "拉開最暗到最亮"),
+            Self::ScaleImageMinMax => write!(f, "依最小／最大值拉伸"),
             Self::MDiv => write!(f, "除以透明度"),
-            Self::LUT(_) => write!(f, "套用 LUT 色表"),
+            Self::LUT(_) => write!(f, "套用色彩 LUT"),
             Self::Filter3x3(_) => write!(f, "3×3 濾鏡"),
             Self::Annotate(_) => write!(f, "標註"),
             // _ => write!(f, "Not implemented Display"),
@@ -497,7 +497,7 @@ impl ImageOperation {
                                 .filter(|p| p.1 == *val)
                                 .map(|p| p.0)
                                 .nth(0)
-                                .unwrap_or("選擇"),
+                                .unwrap_or("請選擇"),
                         )
                         .show_ui(ui, |ui| {
                             for p in presets {
@@ -835,7 +835,7 @@ impl ImageOperation {
                         });
                     }
 
-                    if ui.button("加一個點").clicked() {
+                    if ui.button("新增控制點").clicked() {
                         pts.push(GradientStop::new(128, [0, 0, 0]));
                         response.mark_changed();
                     }
@@ -2441,16 +2441,8 @@ pub fn lossless_tx(p: &std::path::Path, transform: turbojpeg::Transform) -> anyh
 
     // make sure crop is aligned to mcu bounds
     if let Some(c) = transform.crop.as_mut() {
-        let (old_x, old_y) = (c.x, c.y);
         c.x = (c.x as f32 / mcu_w as f32) as usize * mcu_w;
         c.y = (c.y as f32 / mcu_h as f32) as usize * mcu_h;
-        // 左上角往左上退了，寬高補回來，右下角才不會跟著跑掉
-        if let Some(w) = c.width.as_mut() {
-            *w = (*w + old_x - c.x).min(header.width - c.x);
-        }
-        if let Some(h) = c.height.as_mut() {
-            *h = (*h + old_y - c.y).min(header.height - c.y);
-        }
         // the start point may have shifted, make sure we don't go over bounds
         // if let Some(crop_w) = c.width.as_mut() {
         //     *crop_w = *crop_w;
@@ -2503,7 +2495,7 @@ fn lossless_bytes(
 
 /// JPEG 照片 EXIF 裡的方向，1 是正的
 #[cfg(feature = "turbo")]
-fn jpeg_orientation(jpeg_data: &[u8]) -> u32 {
+pub(crate) fn jpeg_orientation(jpeg_data: &[u8]) -> u32 {
     exif::Reader::new()
         .read_from_container(&mut std::io::Cursor::new(jpeg_data))
         .ok()

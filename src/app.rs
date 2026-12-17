@@ -698,7 +698,7 @@ impl OculanteApp {
                     self.state.toasts.error(m);
                 }
                 Message::Saved(_) => {
-                    self.state.toasts.info("已存檔");
+                    self.state.toasts.info("已儲存");
                 }
             }
         }

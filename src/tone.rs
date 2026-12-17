@@ -329,7 +329,7 @@ pub fn levels_ui(ui: &mut Ui, levels: &mut [Levels; 4], item_id: u64) -> Respons
         response.mark_changed();
     }
     ui.horizontal(|ui| {
-        ui.label("輸入");
+        ui.label("快速鍵");
         let white = level.white;
         if byte_field(ui, &mut level.black, 0..=white.saturating_sub(2)) {
             response.mark_changed();
@@ -381,7 +381,7 @@ pub fn levels_ui(ui: &mut Ui, levels: &mut [Levels; 4], item_id: u64) -> Respons
         if byte_field(ui, &mut level.out_white, 0..=255) {
             response.mark_changed();
         }
-        if *level != Levels::default() && ui.button("還原").clicked() {
+        if *level != Levels::default() && ui.button("重設").clicked() {
             *level = Levels::default();
             response.mark_changed();
         }
@@ -541,7 +541,7 @@ pub fn curves_ui(ui: &mut Ui, curves: &mut [Vec<(u8, u8)>; 4], item_id: u64) -> 
             } else {
                 points[i + 1].0.saturating_sub(1)
             };
-            ui.label("輸入");
+            ui.label("快速鍵");
             if byte_field(ui, &mut points[i].0, low..=high.max(low)) {
                 response.mark_changed();
             }
@@ -554,7 +554,7 @@ pub fn curves_ui(ui: &mut Ui, curves: &mut [Vec<(u8, u8)>; 4], item_id: u64) -> 
                 "Drag a point to move it, off the graph or with a right click to remove it",
             );
         }
-        if *points != straight_curve() && ui.button("還原").clicked() {
+        if *points != straight_curve() && ui.button("重設").clicked() {
             *points = straight_curve();
             ui.ctx().data_mut(|d| d.remove::<usize>(selected_id));
             response.mark_changed();

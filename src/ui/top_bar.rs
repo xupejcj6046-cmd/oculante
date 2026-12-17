@@ -181,7 +181,7 @@ pub fn main_menu(ui: &mut Ui, state: &mut OculanteState) {
         // 右邊留給開啟、選單（和沒有標題列時的最小化、最大化、關閉）
         let own_buttons = !crate::window_config::has_decorations();
         let right_side = if own_buttons {
-            ICON_SIZE * 8.5
+            ICON_SIZE * 10.8
         } else {
             ICON_SIZE * 3.5
         };
@@ -573,7 +573,7 @@ pub fn draw_hamburger_menu(ui: &mut Ui, state: &mut OculanteState) {
                 ui.close();
             }
 
-            if ui.styled_button(format!("{GEAR} 設定")).clicked() {
+            if ui.styled_button(format!("{GEAR} 偏好設定")).clicked() {
                 state.settings_enabled = !state.settings_enabled;
                 ui.close();
             }

@@ -6,7 +6,7 @@ use egui::*;
 use quantette::{ImageBuf, PaletteSize, Pipeline, QuantizeMethod};
 
 pub fn palette_ui(ui: &mut Ui, state: &mut OculanteState) {
-    ui.styled_collapsing("調色盤", |ui| {
+    ui.styled_collapsing("色盤", |ui| {
         ui.vertical_centered_justified(|ui| {
             dark_panel(ui, |ui| {
                 ui.allocate_space(vec2(ui.available_width(), 0.));
@@ -75,7 +75,7 @@ pub fn palette_ui(ui: &mut Ui, state: &mut OculanteState) {
                                 });
                             }
                         });
-                        if ui.button("清空").clicked() {
+                        if ui.button("清除").clicked() {
                             ui.ctx().memory_mut(|w| {
                                 w.data.remove_temp::<Vec<[u8; 4]>>("picker".into())
                             });
@@ -162,7 +162,7 @@ pub fn palette_ui(ui: &mut Ui, state: &mut OculanteState) {
                         }
                     }
                 } else {
-                    ui.label("在圖上按右鍵取色");
+                    ui.label("按右鍵取色");
                 }
                 if let Some(img) = &state.current_image
                     && ui.button("從圖片取色").clicked()
@@ -205,7 +205,7 @@ pub fn palette_ui(ui: &mut Ui, state: &mut OculanteState) {
                         if !cols.contains(&sampled_color) {
                             cols.push(sampled_color);
                         } else {
-                            state.send_message_info("調色盤裡已經有這個顏色");
+                            state.send_message_info("這個顏色已在色盤裡");
                         }
                     });
                 }

@@ -230,7 +230,7 @@ pub fn info_ui(
                         dark_panel(ui, |ui| {
                             if let Some(img) = &state.current_image {
                                 if ui
-                                    .button("顯示透明處藏的顏色")
+                                    .button("顯示透明區殘色")
                                     .on_hover_text("標出完全透明、但還留著顏色資料的像素")
                                     .clicked()
                                 {
@@ -266,7 +266,7 @@ pub fn info_ui(
                 }
 
                 ui.horizontal(|ui| {
-                    ui.label("拼貼");
+                    ui.label("拼貼預覽");
                     // The slider fills the row, its value is at the right edge like the
                     // others. The value takes 40 points.
                     let spacing = ui.spacing().item_spacing.x;
@@ -397,12 +397,12 @@ fn advanced_ui(ui: &mut Ui, state: &mut OculanteState) {
     if let Some(info) = &state.image_metadata {
         info_row(
             ui,
-            |ui| ui.label("顏色數"),
+            |ui| ui.label("顏色數量"),
             format!("{}", info.num_colors),
         );
         info_row(
             ui,
-            |ui| ui.label("全透明像素"),
+            |ui| ui.label("完全透明"),
             format!(
                 "{:.2}%",
                 (info.num_transparent_pixels as f32 / info.num_pixels as f32) * 100.
