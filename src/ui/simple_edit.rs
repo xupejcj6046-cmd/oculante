@@ -919,15 +919,20 @@ pub fn save_blocker(state: &OculanteState) -> &'static str {
     }
 }
 
-/// 畫面上的圖是不是目前選的那個。網路模式的路徑只是顯示用的標籤（"network port …"），
-/// 網路送來的圖沒有檔案，收到的就是目前的。
+/// 畫面上的圖是不是目前選的那個。看那一格自己的來源：讀檔來的圖要跟目前路徑一樣
+/// （換圖時舊圖還在畫面上就不算）；網路、剪貼簿送來的圖沒有檔案，畫面上的就是要存的。
+/// 不看 network_mode：監聽中也可以開本機檔。
 fn image_is_current(state: &OculanteState) -> bool {
-    state.network_mode || state.shown_path == state.current_path
+    state.shown_path.is_none() || state.shown_path == state.current_path
 }
 
-/// 真正的檔案：可以覆蓋存檔、可以拿它的 EXIF。網路模式沒有檔案。
+/// 真正的檔案：畫面上的圖是從它讀來的，可以覆蓋存檔、拿它的 EXIF、無損存 JPEG。
+/// 網路、剪貼簿的圖沒有檔案（網路模式的路徑只是 "network port …" 標籤）。
 pub fn image_file(state: &OculanteState) -> Option<PathBuf> {
-    state.current_path.clone().filter(|_| !state.network_mode)
+    state
+        .shown_path
+        .clone()
+        .filter(|p| state.current_path.as_ref() == Some(p))
 }
 
 fn save_section(ui: &mut Ui, state: &mut OculanteState, ctx: &egui::Context) {
@@ -2030,20 +2035,34 @@ mod tests {
         assert_eq!(source, None);
     }
 
-    /// 網路模式：路徑只是標籤，網路的圖沒有檔案。可以另存新檔，不能覆蓋存檔
+    /// 網路的圖沒有檔案：可以另存新檔，不能覆蓋存檔。監聽中開本機檔照樣可以覆蓋，
+    /// 也照樣檢查畫面上是不是舊圖。
     #[test]
     fn a_network_image_can_be_saved_as_but_not_over() {
         let mut state = OculanteState::default();
         state.network_mode = true;
+        state.is_loaded = true;
+        // 網路送來的圖
         state.current_path = Some(PathBuf::from("network port 1234"));
         state.shown_path = None;
-        state.is_loaded = true;
         assert_eq!(save_blocker(&state), "");
         assert_eq!(image_file(&state), None);
-        state.network_mode = false;
+
+        // 監聽中開了本機檔，它的圖到了
         state.current_path = Some(PathBuf::from("a.jpg"));
         state.shown_path = Some(PathBuf::from("a.jpg"));
+        assert_eq!(save_blocker(&state), "");
         assert_eq!(image_file(&state), Some(PathBuf::from("a.jpg")));
+
+        // 換到 b.jpg，畫面上還是 a 的圖：不能存
+        state.current_path = Some(PathBuf::from("b.jpg"));
+        assert_eq!(save_blocker(&state), "圖還在載入");
+        assert_eq!(image_file(&state), None);
+
+        // 開著本機檔時收到網路的圖：可以另存，不能拿它蓋掉 b.jpg
+        state.shown_path = None;
+        assert_eq!(save_blocker(&state), "");
+        assert_eq!(image_file(&state), None);
     }
 
     /// 讀檔送來的格子包在 Frame::Loaded 裡，get_image 要拿到裡面的圖，跟拆開後一樣
