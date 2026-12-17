@@ -29,7 +29,8 @@ fn assert_valid_image(frame: &Frame) {
         Frame::UpdateTexture
         | Frame::UpdateTextureArea(_)
         | Frame::AnimationEnd(_)
-        | Frame::Item { .. } => {
+        | Frame::Item { .. }
+        | Frame::Loaded { .. } => {
             panic!("Expected an image frame, got {frame}")
         }
     }

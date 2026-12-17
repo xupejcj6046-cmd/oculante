@@ -455,11 +455,12 @@ fn create_temp(dest: &Path) -> std::io::Result<std::path::PathBuf> {
             ".{stem}.oculante-{}-{nanos:x}-{n}{ext}",
             std::process::id()
         ));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)
-        {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        // 寫的時候只有自己讀得到，換掉原檔前才套原檔的權限
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        match options.open(&temp) {
             Ok(_) => return Ok(temp),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = Some(e),
             Err(e) => return Err(e),
@@ -468,13 +469,14 @@ fn create_temp(dest: &Path) -> std::io::Result<std::path::PathBuf> {
     Err(last.unwrap_or_else(|| std::io::Error::other("no temporary file")))
 }
 
-/// 要換掉的實際檔案：是連結就換連結指到的檔案，不是把連結換成一般檔
-fn real_target(dest: &Path) -> std::path::PathBuf {
+/// 要換掉的實際檔案：是連結就換連結指到的檔案，不是把連結換成一般檔。
+/// 連結解析不了（斷掉、繞圈、沒權限）就不存，免得把連結換成一般檔。
+fn real_target(dest: &Path) -> anyhow::Result<std::path::PathBuf> {
     match std::fs::symlink_metadata(dest) {
-        Ok(m) if m.file_type().is_symlink() => {
-            std::fs::canonicalize(dest).unwrap_or_else(|_| dest.to_path_buf())
-        }
-        _ => dest.to_path_buf(),
+        Ok(m) if m.file_type().is_symlink() => std::fs::canonicalize(dest).map_err(|e| {
+            anyhow::anyhow!("{} 是連結，但找不到它指到的檔案：{e}", dest.display())
+        }),
+        _ => Ok(dest.to_path_buf()),
     }
 }
 
@@ -507,7 +509,7 @@ pub fn replace_file(
     dest: &Path,
     write: impl FnOnce(&Path) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    let dest = real_target(dest);
+    let dest = real_target(dest)?;
     let dest = dest.as_path();
     let temp = create_temp(dest)?;
     let original = std::fs::metadata(dest).ok();
@@ -1903,14 +1905,26 @@ mod tests {
             assert!(parsed.exif().is_some());
         }
 
-        // 寫不進去（唯讀）：錯誤，replace_file 不會拿它換掉原檔
-        let mut permissions = std::fs::metadata(&jpeg).unwrap().permissions();
-        permissions.set_readonly(true);
-        std::fs::set_permissions(&jpeg, permissions.clone()).unwrap();
-        assert!(crate::ui::add_exif(&jpeg, exif).is_err());
-        #[allow(clippy::permissions_set_readonly_false)]
-        permissions.set_readonly(false);
-        std::fs::set_permissions(&jpeg, permissions).unwrap();
+        // EXIF 準備好了卻寫不進去（像磁碟滿）：錯誤，replace_file 不會拿它換掉原檔
+        let before = std::fs::read(&jpeg).unwrap();
+        let result = crate::ui::add_exif_with(&jpeg, exif, |_, _| {
+            Err(std::io::Error::other("disk full"))
+        });
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&jpeg).unwrap(), before);
+        let dest = dir.join("c.jpg");
+        std::fs::write(&dest, b"original").unwrap();
+        let saved = replace_file(&dest, |temp| {
+            std::fs::copy(&jpeg, temp)?;
+            crate::ui::add_exif_with(
+                temp,
+                Some(crate::tests::exif_with_orientation(1).into()),
+                |_, _| Err(std::io::Error::other("disk full")),
+            )?;
+            Ok(())
+        });
+        assert!(saved.is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"original");
         _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1946,5 +1960,62 @@ mod tests {
         let mode = std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 斷掉的連結：不存，連結留著
+    #[cfg(unix)]
+    #[test]
+    fn a_broken_link_is_not_replaced() {
+        let dir = std::env::temp_dir().join("oculante_test_broken_link");
+        _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let link = dir.join("link.jpg");
+        std::os::unix::fs::symlink(dir.join("gone.jpg"), &link).unwrap();
+        assert!(write_replacing(&link, b"new").is_err());
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 暫存檔一建好就只有自己讀得到
+    #[cfg(unix)]
+    #[test]
+    fn the_temporary_file_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join("oculante_test_temp_mode");
+        _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let temp = create_temp(&dir.join("a.jpg")).unwrap();
+        let mode = std::fs::metadata(&temp).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 換圖時 A 的格子還排在後面：載入 B 之後才收到的 A 丟掉，B 的照收，帶著 B 的檔名
+    #[test]
+    fn a_frame_of_the_previous_image_is_dropped() {
+        use crate::utils::{Frame, Player, current_frame};
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let (messages, _) = std::sync::mpsc::channel();
+        let mut player = Player::new(sender, 10, messages, Default::default());
+        let (a, b) = (PathBuf::from("a.png"), PathBuf::from("b.png"));
+        player.cache.insert(&a, 0, std::sync::Arc::new(DynamicImage::new_rgb8(2, 2)));
+        player.cache.insert(&b, 0, std::sync::Arc::new(DynamicImage::new_rgb8(3, 3)));
+        player.load(&a);
+        player.load(&b);
+        let frames: Vec<Frame> = receiver
+            .try_iter()
+            .filter(|f| matches!(f, Frame::Loaded { .. }))
+            .collect();
+        assert_eq!(frames.len(), 2);
+        let mut kept = frames
+            .into_iter()
+            .filter_map(|f| current_frame(f, player.current_load()));
+        let (frame, source) = kept.next().unwrap();
+        assert_eq!(source, Some(b));
+        assert_eq!(frame.get_image().map(|i| i.width()), Some(3));
+        assert!(kept.next().is_none());
+        // 不是讀檔來的格子（編輯結果）照收，沒有檔名
+        let (_, source) = current_frame(Frame::UpdateTexture, player.current_load()).unwrap();
+        assert_eq!(source, None);
     }
 }

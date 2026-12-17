@@ -517,6 +517,12 @@ impl OculanteApp {
     }
 
     fn process_frame(&mut self, ctx: &egui::Context, frame: Frame) {
+        // 換圖後才到的舊格子丟掉，畫面、is_loaded、shown_path 都不動
+        let Some((frame, source)) =
+            crate::utils::current_frame(frame, self.state.player.current_load())
+        else {
+            return;
+        };
         // The frames of an animation go to the animation, the clock in `ui` shows them
         match frame {
             Frame::Animation(img, delay) => {
@@ -602,7 +608,8 @@ impl OculanteApp {
         ) {
             // a new image, its numbers are computed when the info panel shows them
             self.state.image_metadata = None;
-            self.state.shown_path = self.state.current_path.clone();
+            // 讀檔送來的圖才知道是哪個檔案；剪貼簿、網路的圖沒有檔案
+            self.state.shown_path = source.clone();
             self.state.image_version += 1;
             self.state.edit_state.result_pixel_op = Default::default();
             self.state.edit_state.result_image_op = Default::default();
@@ -685,7 +692,10 @@ impl OculanteApp {
                 ctx.request_repaint();
             }
             // handled at the top
-            Frame::Animation(..) | Frame::AnimationEnd(_) | Frame::Item { .. } => {}
+            Frame::Animation(..)
+            | Frame::AnimationEnd(_)
+            | Frame::Item { .. }
+            | Frame::Loaded { .. } => {}
         }
 
         // Update window title

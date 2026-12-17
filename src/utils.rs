@@ -396,6 +396,12 @@ impl Player {
         let (stop_sender, stop_receiver): (Sender<()>, Receiver<()>) = mpsc::channel();
         self.stop_sender = stop_sender;
         self.send_image_count(img_location, item);
+        let load = self.current_load();
+        let tag = |frame: Frame| Frame::Loaded {
+            load,
+            path: img_location.to_owned(),
+            frame: Box::new(frame),
+        };
 
         if let Some(cached_image) = self.cache.get(img_location, item) {
             debug!("Cache hit for {} ({item})", img_location.display());
@@ -403,9 +409,9 @@ impl Player {
             let frame = Frame::new_still(cached_image);
             if let Some(fs) = forced_frame_source {
                 debug!("Frame source set to {fs}");
-                _ = self.image_sender.send(frame.transmute(fs));
+                _ = self.image_sender.send(tag(frame.transmute(fs)));
             } else {
-                _ = self.image_sender.send(frame);
+                _ = self.image_sender.send(tag(frame));
             }
             return;
         }
@@ -415,6 +421,7 @@ impl Player {
         send_image_threaded(
             img_location,
             item,
+            load,
             self.image_sender.clone(),
             self.message_sender.clone(),
             stop_receiver,
@@ -459,6 +466,11 @@ impl Player {
     pub fn stop(&self) {
         _ = self.stop_sender.send(());
     }
+
+    /// 第幾次載入，送出的格子帶著它
+    pub fn current_load(&self) -> usize {
+        self.loads.load(std::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 /// The egui context, for threads that have something new to show.
@@ -480,7 +492,8 @@ pub fn request_repaint() {
 pub fn send_image_threaded(
     img_location: &Path,
     item: usize,
-    texture_sender: Sender<Frame>,
+    load: usize,
+    image_sender: Sender<Frame>,
     message_sender: Sender<Message>,
     stop_receiver: Receiver<()>,
     forced_frame_source: Option<Frame>,
@@ -491,6 +504,12 @@ pub fn send_image_threaded(
     let path = img_location.to_path_buf();
     thread::spawn(move || {
         let timer = std::time::Instant::now();
+        // 每一格都帶著檔案和載入次數
+        let texture_sender = TaggedSender {
+            sender: image_sender,
+            load,
+            path: path.clone(),
+        };
 
         match open_image_item(&loc, item, Some(message_sender.clone()), Some(decoder_opts)) {
             Ok(frame_receiver) => {
@@ -561,6 +580,23 @@ pub fn send_image_threaded(
     });
 }
 
+/// 送出的格子包成 `Frame::Loaded`
+struct TaggedSender {
+    sender: Sender<Frame>,
+    load: usize,
+    path: PathBuf,
+}
+
+impl TaggedSender {
+    fn send(&self, frame: Frame) -> Result<(), mpsc::SendError<Frame>> {
+        self.sender.send(Frame::Loaded {
+            load: self.load,
+            path: self.path.clone(),
+            frame: Box::new(frame),
+        })
+    }
+}
+
 /// A single frame
 #[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Display)]
@@ -588,6 +624,29 @@ pub enum Frame {
         item: usize,
         count: usize,
     },
+    /// 播放器讀檔送來的格子，帶著是哪個檔案、第幾次載入。換圖後還排在後面的
+    /// 舊格子靠這個認出來丟掉，不會被當成新檔的圖
+    Loaded {
+        load: usize,
+        path: PathBuf,
+        frame: Box<Frame>,
+    },
+}
+
+/// 播放器送來的格子拆開：是舊的載入送來的就丟掉（`None`），否則回傳格子和它的檔案。
+/// 不是播放器送的（編輯結果、剪貼簿、網路）沒有檔案。
+pub fn current_frame(frame: Frame, current_load: usize) -> Option<(Frame, Option<PathBuf>)> {
+    match frame {
+        Frame::Loaded { load, path, frame } => {
+            if load == current_load {
+                Some((*frame, Some(path)))
+            } else {
+                debug!("Dropped a frame of an older load of {}", path.display());
+                None
+            }
+        }
+        other => Some((other, None)),
+    }
 }
 
 /// The smallest rectangle around both
@@ -632,12 +691,14 @@ impl Frame {
                 Frame::UpdateTexture
                 | Frame::UpdateTextureArea(_)
                 | Frame::AnimationEnd(_)
-                | Frame::Item { .. } => (),
+                | Frame::Item { .. }
+                | Frame::Loaded { .. } => (),
             },
             Frame::UpdateTexture
             | Frame::UpdateTextureArea(_)
             | Frame::AnimationEnd(_)
-            | Frame::Item { .. } => (),
+            | Frame::Item { .. }
+            | Frame::Loaded { .. } => (),
         }
         forced_variant
     }

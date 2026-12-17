@@ -791,13 +791,22 @@ fn save_with_encoding(
 /// 把 EXIF 寫進剛存好的暫存檔。EXIF 準備不起來（格式不支援、資料壞掉）就不帶，
 /// 回傳一句提醒；檔案已經準備好卻寫不進去（磁碟滿）是錯誤，整個存檔中止，原檔不動。
 pub(crate) fn add_exif(temp: &Path, exif: Option<img_parts::Bytes>) -> anyhow::Result<Option<String>> {
+    add_exif_with(temp, exif, |path, data| std::fs::write(path, data))
+}
+
+/// `add_exif`，寫檔的方法可以換（測試用一定失敗的寫法）
+pub(crate) fn add_exif_with(
+    temp: &Path,
+    exif: Option<img_parts::Bytes>,
+    write: impl FnOnce(&Path, Vec<u8>) -> std::io::Result<()>,
+) -> anyhow::Result<Option<String>> {
     if exif.is_none() {
         debug!("No raw exif");
         return Ok(None);
     }
     match with_exif(temp, exif) {
         Ok(Some(output)) => {
-            std::fs::write(temp, output)?;
+            write(temp, output)?;
             Ok(None)
         }
         Ok(None) => Ok(None),
