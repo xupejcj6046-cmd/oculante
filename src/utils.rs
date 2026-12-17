@@ -1187,6 +1187,7 @@ pub fn close_image(state: &mut OculanteState) {
     state.player.stop();
     state.current_image = None;
     state.current_path = None;
+    state.shown_path = None;
     state.image_metadata = None;
     state.edit_state = Default::default();
     state.scrubber = Default::default();
@@ -1443,20 +1444,26 @@ pub fn raw_exif(path: &Path) -> Option<Bytes> {
 }
 
 pub fn fix_exif(p: &Path, exif: Option<Bytes>) -> Result<()> {
-    use std::fs;
-    let input = fs::read(p)?;
+    if let Some(output) = with_exif(p, exif)? {
+        std::fs::write(p, output)?;
+    }
+    Ok(())
+}
+
+/// 檔案 `p` 換上 `exif` 之後的內容，只在記憶體裡做，不寫檔。`None` 是不用改
+/// （EXIF 太大放不進 JPEG）。出錯表示 EXIF 帶不上，檔案本身沒動過。
+pub fn with_exif(p: &Path, exif: Option<Bytes>) -> Result<Option<Vec<u8>>> {
+    let input = std::fs::read(p)?;
     let mut dynimage = DynImage::from_bytes(input.into())?.context("Unsupported EXIF format")?;
     // A JPEG holds it in one segment of up to 64 KB, img-parts panics on more
     if matches!(dynimage, DynImage::Jpeg(_)) && exif.as_ref().is_some_and(|e| e.len() > 65527) {
         info!("The EXIF data is too big for a JPEG, saved without it");
-        return Ok(());
+        return Ok(None);
     }
     dynimage.set_exif(exif);
-    // 先在記憶體裡做好再寫，寫失敗才不會把圖弄壞一半
     let mut output = Vec::new();
     dynimage.encoder().write_to(&mut output)?;
-    fs::write(p, output)?;
-    Ok(())
+    Ok(Some(output))
 }
 
 pub fn clipboard_to_image() -> Result<DynamicImage> {

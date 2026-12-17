@@ -602,6 +602,7 @@ impl OculanteApp {
         ) {
             // a new image, its numbers are computed when the info panel shows them
             self.state.image_metadata = None;
+            self.state.shown_path = self.state.current_path.clone();
             self.state.image_version += 1;
             self.state.edit_state.result_pixel_op = Default::default();
             self.state.edit_state.result_image_op = Default::default();

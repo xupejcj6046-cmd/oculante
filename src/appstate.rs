@@ -94,6 +94,9 @@ pub struct OculanteState {
     pub animated: bool,
     /// 簡單編輯覆蓋存檔後重新讀這個檔，它的 .oculante 編輯已經存進檔案裡，不要再套一次
     pub skip_saved_edits: Option<PathBuf>,
+    /// 畫面上這張圖是從哪個檔案讀來的。換圖時 current_path 先換、圖還是舊的，
+    /// 新圖真的到了才跟著換，存檔前要兩個一樣
+    pub shown_path: Option<PathBuf>,
     /// 按了「關閉圖片」，播放中的動畫也要停
     pub close_requested: bool,
     pub settings_enabled: bool,
@@ -250,6 +253,7 @@ impl Default for OculanteState {
             current_image: Default::default(),
             animated: false,
             skip_saved_edits: None,
+            shown_path: None,
             close_requested: false,
             current_path: Default::default(),
             settings_enabled: Default::default(),

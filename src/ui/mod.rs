@@ -777,14 +777,7 @@ fn save_with_encoding(
     let mut warning = None;
     simple_edit::replace_file(path, |temp| {
         encoding_options.save(image, temp)?;
-        if exif.is_some() {
-            if let Err(e) = fix_exif(temp, exif) {
-                error!("EXIF 沒寫進 {}：{e}", path.display());
-                warning = Some(format!("拍攝日期等 EXIF 沒寫進去：{e}"));
-            }
-        } else {
-            debug!("No raw exif");
-        }
+        warning = add_exif(temp, exif)?;
         simple_edit::restore_modified_time(temp, modified);
         Ok(())
     })?;
@@ -793,6 +786,26 @@ fn save_with_encoding(
         debug!("No thumbnail for {}: {e}", path.display());
     }
     Ok(warning)
+}
+
+/// 把 EXIF 寫進剛存好的暫存檔。EXIF 準備不起來（格式不支援、資料壞掉）就不帶，
+/// 回傳一句提醒；檔案已經準備好卻寫不進去（磁碟滿）是錯誤，整個存檔中止，原檔不動。
+pub(crate) fn add_exif(temp: &Path, exif: Option<img_parts::Bytes>) -> anyhow::Result<Option<String>> {
+    if exif.is_none() {
+        debug!("No raw exif");
+        return Ok(None);
+    }
+    match with_exif(temp, exif) {
+        Ok(Some(output)) => {
+            std::fs::write(temp, output)?;
+            Ok(None)
+        }
+        Ok(None) => Ok(None),
+        Err(e) => {
+            error!("EXIF 沒寫進 {}：{e}", temp.display());
+            Ok(Some(format!("拍攝日期等 EXIF 沒寫進去：{e}")))
+        }
+    }
 }
 
 pub fn open_popup(ctx: &egui::Context, id: Id) {

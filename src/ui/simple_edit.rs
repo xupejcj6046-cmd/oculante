@@ -431,8 +431,11 @@ pub fn restore_modified_time(path: &Path, time: Option<std::time::SystemTime>) {
     }
 }
 
-/// 原檔旁邊的暫存檔名，副檔名不變
-fn temp_path(dest: &Path) -> std::path::PathBuf {
+/// 在原檔旁邊建一個新的暫存檔，副檔名不變。用 create_new：名字撞到別人的檔案
+/// （或連結）就換一個，不會截斷它；同時存兩次也各拿各的。
+fn create_temp(dest: &Path) -> std::io::Result<std::path::PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
     let stem = dest
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
@@ -441,7 +444,38 @@ fn temp_path(dest: &Path) -> std::path::PathBuf {
         .extension()
         .map(|e| format!(".{}", e.to_string_lossy()))
         .unwrap_or_default();
-    dest.with_file_name(format!(".{stem}.oculante-{}{ext}", std::process::id()))
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or_default();
+    let mut last = None;
+    for _ in 0..100 {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let temp = dest.with_file_name(format!(
+            ".{stem}.oculante-{}-{nanos:x}-{n}{ext}",
+            std::process::id()
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+        {
+            Ok(_) => return Ok(temp),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = Some(e),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::other("no temporary file")))
+}
+
+/// 要換掉的實際檔案：是連結就換連結指到的檔案，不是把連結換成一般檔
+fn real_target(dest: &Path) -> std::path::PathBuf {
+    match std::fs::symlink_metadata(dest) {
+        Ok(m) if m.file_type().is_symlink() => {
+            std::fs::canonicalize(dest).unwrap_or_else(|_| dest.to_path_buf())
+        }
+        _ => dest.to_path_buf(),
+    }
 }
 
 /// 檔案的建立時間，換掉檔案後放回去（Windows 的「建立日期」排序才不會跳）
@@ -473,14 +507,26 @@ pub fn replace_file(
     dest: &Path,
     write: impl FnOnce(&Path) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    let temp = temp_path(dest);
+    let dest = real_target(dest);
+    let dest = dest.as_path();
+    let temp = create_temp(dest)?;
+    let original = std::fs::metadata(dest).ok();
     let created = created_time(dest);
     let result = write(&temp).and_then(|_| {
         restore_created_time(&temp, created);
+        // 權限跟原檔一樣（Unix 的 0600 不會變成 0644）
+        // （Windows 只有唯讀一個旗標：唯讀的原檔本來就換不掉，不用搬）
+        #[cfg(unix)]
+        if let Some(original) = &original {
+            std::fs::set_permissions(&temp, original.permissions())?;
+        }
+        #[cfg(not(unix))]
+        let _ = &original;
         std::fs::rename(&temp, dest)?;
         Ok(())
     });
     if result.is_err() {
+        // 只刪自己建的暫存檔
         _ = std::fs::remove_file(&temp);
     }
     result
@@ -857,6 +903,20 @@ fn color_section(ui: &mut Ui, state: &mut OculanteState, pixels_changed: &mut bo
     }
 }
 
+/// 現在為什麼不能存，可以存時是空字串。拉框中、圖還在載入、畫面上的圖不是
+/// 目前這個檔案的（新圖還沒到）、進階面板暫時關掉所有編輯時都不能存。
+pub fn save_blocker(state: &OculanteState) -> &'static str {
+    if state.edit_state.simple.cropping {
+        "先按「套用裁切」或「取消」再存檔"
+    } else if !state.is_loaded || state.shown_path != state.current_path {
+        "圖還在載入"
+    } else if state.edit_state.skip_processing {
+        "進階面板的「暫時關掉所有編輯」勾著，先取消再存檔"
+    } else {
+        ""
+    }
+}
+
 fn save_section(ui: &mut Ui, state: &mut OculanteState, ctx: &egui::Context) {
     section(ui, "存檔");
     let plan = lossless_plan(state);
@@ -866,16 +926,7 @@ fn save_section(ui: &mut Ui, state: &mut OculanteState, ctx: &egui::Context) {
     }) || state.edit_state.pixel_op_stack.iter().any(|item| item.active)
         || state.edit_state.paint_strokes.iter().any(|s| !s.is_empty());
     let cropping = state.edit_state.simple.cropping;
-    // 拉框中、圖還在載入、進階面板暫時關掉所有編輯時都不能存
-    let not_ready = if cropping {
-        "先按「套用裁切」或「取消」再存檔"
-    } else if !state.is_loaded {
-        "圖還在載入"
-    } else if state.edit_state.skip_processing {
-        "進階面板的「暫時關掉所有編輯」勾著，先取消再存檔"
-    } else {
-        ""
-    };
+    let not_ready = save_blocker(state);
     let ready = not_ready.is_empty();
     if !ready {
         ui.label(RichText::new(not_ready).small());
@@ -908,7 +959,7 @@ fn save_section(ui: &mut Ui, state: &mut OculanteState, ctx: &egui::Context) {
         };
         modal.show(question, |_| {
             let asked = ctx.data(|d| d.get_temp::<PathBuf>(asked_id));
-            if asked.as_ref() != Some(&p) || !state.is_loaded {
+            if asked.as_ref() != Some(&p) || !save_blocker(state).is_empty() {
                 state.send_message_err("圖已經換了，沒有存檔");
                 return;
             }
@@ -1762,6 +1813,138 @@ mod tests {
             assert_eq!(created_time(&dest), created);
         }
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 換圖時路徑先換、畫面還是舊圖（中間收到舊圖的更新也會設 is_loaded），
+    /// 這時不能存，不然舊圖會蓋掉新檔
+    #[test]
+    fn the_old_image_is_not_saved_over_the_new_file() {
+        let mut state = OculanteState::default();
+        state.current_path = Some(PathBuf::from("a.jpg"));
+        state.shown_path = Some(PathBuf::from("a.jpg"));
+        state.is_loaded = true;
+        assert_eq!(save_blocker(&state), "");
+        // load() 先換路徑，舊圖收到更新時 is_loaded 又變回 true
+        state.current_path = Some(PathBuf::from("b.jpg"));
+        state.is_loaded = true;
+        assert_eq!(save_blocker(&state), "圖還在載入");
+        state.shown_path = Some(PathBuf::from("b.jpg"));
+        assert_eq!(save_blocker(&state), "");
+        state.edit_state.skip_processing = true;
+        assert_ne!(save_blocker(&state), "");
+    }
+
+    /// 兩次同時存到同一個檔案：各用各的暫存檔，兩次都成功，不留暫存檔；
+    /// 名字剛好撞到的既有檔案不會被截斷
+    #[test]
+    fn two_saves_at_once_do_not_share_a_temporary_file() {
+        let dir = std::env::temp_dir().join("oculante_test_two_saves");
+        _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("a.jpg");
+        std::fs::write(&dest, b"original").unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let handles: Vec<_> = [b"first".to_vec(), b"second".to_vec()]
+            .into_iter()
+            .map(|content| {
+                let dest = dest.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    replace_file(&dest, |temp| {
+                        std::fs::write(temp, &content)?;
+                        // 兩邊都寫好暫存檔才換，以前同一個名字會互相蓋掉
+                        barrier.wait();
+                        assert_eq!(std::fs::read(temp)?, content);
+                        Ok(())
+                    })
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap().unwrap();
+        }
+        let saved = std::fs::read(&dest).unwrap();
+        assert!(saved == b"first" || saved == b"second");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+
+        // 跟暫存檔同名的檔案已經在了：換別的名字，那個檔案不動
+        let temp = create_temp(&dest).unwrap();
+        std::fs::write(&temp, b"someone else").unwrap();
+        let other = create_temp(&dest).unwrap();
+        assert_ne!(temp, other);
+        assert_eq!(std::fs::read(&temp).unwrap(), b"someone else");
+        _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// EXIF 帶不上只提醒，圖照存；暫存檔寫不進去是錯誤，整個存檔中止
+    #[test]
+    fn a_failed_write_stops_the_save_but_a_bad_exif_does_not() {
+        let dir = std::env::temp_dir().join("oculante_test_add_exif");
+        _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exif = Some(crate::tests::exif_with_orientation(1).into());
+
+        // 不是圖：EXIF 帶不上，提醒一句，檔案不動
+        let not_an_image = dir.join("a.jpg");
+        std::fs::write(&not_an_image, b"not an image").unwrap();
+        let warning = crate::ui::add_exif(&not_an_image, exif.clone()).unwrap();
+        assert!(warning.is_some());
+        assert_eq!(std::fs::read(&not_an_image).unwrap(), b"not an image");
+
+        // 好好的 JPEG：EXIF 寫進去
+        let jpeg = dir.join("b.jpg");
+        std::fs::copy("res/tests/moss.jpg", &jpeg).unwrap();
+        assert_eq!(crate::ui::add_exif(&jpeg, exif.clone()).unwrap(), None);
+        {
+            use img_parts::ImageEXIF;
+            let bytes = std::fs::read(&jpeg).unwrap();
+            let parsed = img_parts::jpeg::Jpeg::from_bytes(bytes.into()).unwrap();
+            assert!(parsed.exif().is_some());
+        }
+
+        // 寫不進去（唯讀）：錯誤，replace_file 不會拿它換掉原檔
+        let mut permissions = std::fs::metadata(&jpeg).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&jpeg, permissions.clone()).unwrap();
+        assert!(crate::ui::add_exif(&jpeg, exif).is_err());
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&jpeg, permissions).unwrap();
+        _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 目的地是連結：換掉的是連結指到的檔案，連結留著
+    #[cfg(unix)]
+    #[test]
+    fn a_link_keeps_pointing_to_the_saved_file() {
+        let dir = std::env::temp_dir().join("oculante_test_link");
+        _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real.jpg");
+        let link = dir.join("link.jpg");
+        std::fs::write(&real, b"old").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        write_replacing(&link, b"new").unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read(&real).unwrap(), b"new");
+        _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 換掉原檔後權限跟原檔一樣
+    #[cfg(unix)]
+    #[test]
+    fn the_saved_file_keeps_its_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join("oculante_test_mode");
+        _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("a.jpg");
+        std::fs::write(&dest, b"old").unwrap();
+        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o600)).unwrap();
+        write_replacing(&dest, b"new").unwrap();
+        let mode = std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
         _ = std::fs::remove_dir_all(&dir);
     }
 }
