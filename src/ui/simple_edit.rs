@@ -910,13 +910,24 @@ fn color_section(ui: &mut Ui, state: &mut OculanteState, pixels_changed: &mut bo
 pub fn save_blocker(state: &OculanteState) -> &'static str {
     if state.edit_state.simple.cropping {
         "先按「套用裁切」或「取消」再存檔"
-    } else if !state.is_loaded || state.shown_path != state.current_path {
+    } else if !state.is_loaded || !image_is_current(state) {
         "圖還在載入"
     } else if state.edit_state.skip_processing {
         "進階面板的「暫時關掉所有編輯」勾著，先取消再存檔"
     } else {
         ""
     }
+}
+
+/// 畫面上的圖是不是目前選的那個。網路模式的路徑只是顯示用的標籤（"network port …"），
+/// 網路送來的圖沒有檔案，收到的就是目前的。
+fn image_is_current(state: &OculanteState) -> bool {
+    state.network_mode || state.shown_path == state.current_path
+}
+
+/// 真正的檔案：可以覆蓋存檔、可以拿它的 EXIF。網路模式沒有檔案。
+pub fn image_file(state: &OculanteState) -> Option<PathBuf> {
+    state.current_path.clone().filter(|_| !state.network_mode)
 }
 
 fn save_section(ui: &mut Ui, state: &mut OculanteState, ctx: &egui::Context) {
@@ -935,7 +946,7 @@ fn save_section(ui: &mut Ui, state: &mut OculanteState, ctx: &egui::Context) {
     }
 
     let encoders = state.volatile_settings.encoding_options.clone();
-    if let Some(p) = state.current_path.clone() {
+    if let Some(p) = image_file(state) {
         let jpeg_lossless = plan.is_some() && is_jpeg(&p);
         if has_edits && !cropping {
             let note = if jpeg_lossless {
@@ -1018,7 +1029,7 @@ fn save_section(ui: &mut Ui, state: &mut OculanteState, ctx: &egui::Context) {
     #[cfg(feature = "file_open")]
     if save_as {
         let image = state.edit_state.result_pixel_op.clone();
-        let source = state.current_path.clone();
+        let source = image_file(state);
         let start = state.volatile_settings.last_open_directory.clone();
         let sender = state.message_channel.0.clone();
         std::thread::spawn(move || {
@@ -1046,7 +1057,7 @@ fn save_section(ui: &mut Ui, state: &mut OculanteState, ctx: &egui::Context) {
         let key_slice = keys.iter().map(|k| k.as_str()).collect::<Vec<_>>();
         let sender = state.message_channel.0.clone();
         let image = &state.edit_state.result_pixel_op;
-        let source = state.current_path.clone();
+        let source = image_file(state);
         filebrowser::browse_modal(
             true,
             key_slice.as_slice(),
@@ -2017,5 +2028,37 @@ mod tests {
         // 不是讀檔來的格子（編輯結果）照收，沒有檔名
         let (_, source) = current_frame(Frame::UpdateTexture, player.current_load()).unwrap();
         assert_eq!(source, None);
+    }
+
+    /// 網路模式：路徑只是標籤，網路的圖沒有檔案。可以另存新檔，不能覆蓋存檔
+    #[test]
+    fn a_network_image_can_be_saved_as_but_not_over() {
+        let mut state = OculanteState::default();
+        state.network_mode = true;
+        state.current_path = Some(PathBuf::from("network port 1234"));
+        state.shown_path = None;
+        state.is_loaded = true;
+        assert_eq!(save_blocker(&state), "");
+        assert_eq!(image_file(&state), None);
+        state.network_mode = false;
+        state.current_path = Some(PathBuf::from("a.jpg"));
+        state.shown_path = Some(PathBuf::from("a.jpg"));
+        assert_eq!(image_file(&state), Some(PathBuf::from("a.jpg")));
+    }
+
+    /// 讀檔送來的格子包在 Frame::Loaded 裡，get_image 要拿到裡面的圖，跟拆開後一樣
+    #[test]
+    fn get_image_sees_through_a_loaded_frame() {
+        use crate::utils::{Frame, current_frame};
+        let frame = Frame::Loaded {
+            load: 7,
+            path: PathBuf::from("a.png"),
+            frame: Box::new(Frame::new_still(DynamicImage::new_rgb8(5, 3))),
+        };
+        let image = frame.get_image().expect("the image inside");
+        assert_eq!((image.width(), image.height()), (5, 3));
+        let (inner, path) = current_frame(frame, 7).unwrap();
+        assert_eq!(path, Some(PathBuf::from("a.png")));
+        assert_eq!(inner.get_image(), Some(image));
     }
 }

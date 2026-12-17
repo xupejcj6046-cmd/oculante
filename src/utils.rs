@@ -711,6 +711,8 @@ impl Frame {
             | Frame::EditResult(img)
             | Frame::CompareResult(img, _)
             | Frame::Animation(img, _) => Some(DynamicImage::clone(img)),
+            // 讀檔送來的格子包在裡面
+            Frame::Loaded { frame, .. } => frame.get_image(),
             _ => None,
         }
     }
