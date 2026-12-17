@@ -1,0 +1,1492 @@
+//! 簡單編輯：拉框裁切、轉向、翻轉、調大小、亮度、對比、飽和度、自動調整、存檔。
+//!
+//! 用的是原本的編輯堆疊（`image_op_stack`、`pixel_op_stack`），所以切到「進階」
+//! 看得到同一批編輯，存檔也走原本的流程。這裡只管把常用的幾項放在一起，
+//! 並讓它們在堆疊裡保持固定的順序：轉向 → 左右翻轉 → 裁切 → 調大小。
+
+use super::*;
+use crate::appstate::{ImageGeometry, Message, OculanteState};
+use crate::image_editing::{ImageOperation, ImgOpItem, cropped_range};
+use std::path::PathBuf;
+
+/// 裁切框的比例
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CropAspect {
+    #[default]
+    Free,
+    Square,
+    FourThree,
+    SixteenNine,
+    Original,
+}
+
+impl CropAspect {
+    pub const ALL: [Self; 5] = [
+        Self::Free,
+        Self::Square,
+        Self::FourThree,
+        Self::SixteenNine,
+        Self::Original,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Free => "自由",
+            Self::Square => "1:1",
+            Self::FourThree => "4:3",
+            Self::SixteenNine => "16:9",
+            Self::Original => "原比例",
+        }
+    }
+
+    /// 寬除以高。自由比例沒有。`portrait` 把 4:3、16:9 轉成直的 3:4、9:16。
+    pub fn ratio(self, image: (f32, f32), portrait: bool) -> Option<f32> {
+        let r = match self {
+            Self::Free => return None,
+            Self::Square => return Some(1.),
+            Self::FourThree => 4. / 3.,
+            Self::SixteenNine => 16. / 9.,
+            Self::Original => return (image.1 > 0.).then(|| image.0 / image.1),
+        };
+        Some(if portrait { 1. / r } else { r })
+    }
+}
+
+/// 正在拖的是裁切框的哪裡
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum CropDrag {
+    /// 拉一個新框，從這一點（0 到 1）開始
+    New(Pos2),
+    /// 搬整個框，滑鼠抓在框左上角往右下這麼遠的地方
+    Move(Vec2),
+    /// 角：0 左上、1 右上、2 右下、3 左下
+    Corner(usize),
+    /// 邊：0 上、1 右、2 下、3 左
+    Edge(usize),
+}
+
+/// 簡單編輯面板自己的狀態，換圖就重來，不存檔
+#[derive(Debug, Clone, Default)]
+pub struct SimpleEdit {
+    /// 正在圖上拉裁切框
+    pub cropping: bool,
+    /// 裁切框：左、上、右、下各留掉多少，0 到 1，以裁切前的圖為準
+    pub crop: Option<[f32; 4]>,
+    drag: Option<CropDrag>,
+    pub aspect: CropAspect,
+    /// 4:3、16:9 用直的
+    pub portrait: bool,
+    /// 拉框時先關掉的裁切和調大小，結束時照原樣打開
+    paused: Vec<(u64, bool)>,
+    /// 工具列改了編輯，面板要重算一次圖
+    pub changed: bool,
+}
+
+// ===== 堆疊裡的固定位置 =====
+
+/// 簡單編輯管的幾種運算在堆疊裡的順序，其他運算沒有
+fn order_key(op: &ImageOperation) -> Option<u8> {
+    match op {
+        ImageOperation::Rotate(_) => Some(0),
+        ImageOperation::Flip(false) => Some(1),
+        ImageOperation::Crop(_) => Some(2),
+        ImageOperation::Resize { .. } => Some(3),
+        _ => None,
+    }
+}
+
+/// 放進堆疊，排在順序比它後面的第一個運算前面
+fn insert_ordered(stack: &mut Vec<ImgOpItem>, op: ImageOperation) {
+    let key = order_key(&op);
+    let index = key
+        .and_then(|k| {
+            stack
+                .iter()
+                .position(|item| order_key(&item.operation).is_some_and(|other| other > k))
+        })
+        .unwrap_or(stack.len());
+    stack.insert(index, ImgOpItem::new(op));
+}
+
+fn find(stack: &[ImgOpItem], matches: impl Fn(&ImageOperation) -> bool) -> Option<usize> {
+    stack.iter().position(|item| matches(&item.operation))
+}
+
+/// 目前轉了幾度，順時針，0、90、180、270
+pub fn rotation(stack: &[ImgOpItem]) -> i16 {
+    stack
+        .iter()
+        .filter(|item| item.active)
+        .find_map(|item| match item.operation {
+            ImageOperation::Rotate(angle) => Some(angle.rem_euclid(360)),
+            _ => None,
+        })
+        .unwrap_or(0)
+}
+
+fn set_rotation(stack: &mut Vec<ImgOpItem>, angle: i16) {
+    let angle = angle.rem_euclid(360);
+    match find(stack, |op| matches!(op, ImageOperation::Rotate(_))) {
+        Some(i) if angle == 0 => {
+            stack.remove(i);
+        }
+        Some(i) => {
+            stack[i].operation = ImageOperation::Rotate(angle);
+            stack[i].active = true;
+        }
+        None if angle != 0 => insert_ordered(stack, ImageOperation::Rotate(angle)),
+        None => {}
+    }
+}
+
+/// 有沒有左右翻轉
+pub fn flipped(stack: &[ImgOpItem]) -> bool {
+    stack
+        .iter()
+        .any(|item| item.active && item.operation == ImageOperation::Flip(false))
+}
+
+fn toggle_flip(stack: &mut Vec<ImgOpItem>) {
+    match find(stack, |op| *op == ImageOperation::Flip(false)) {
+        Some(i) => {
+            stack.remove(i);
+        }
+        None => insert_ordered(stack, ImageOperation::Flip(false)),
+    }
+}
+
+/// 裁切框跟著圖順時針轉 90 度：左邊變上面
+pub fn margins_cw<T: Copy>(m: [T; 4]) -> [T; 4] {
+    [m[3], m[0], m[1], m[2]]
+}
+
+/// 裁切框跟著圖逆時針轉 90 度：上面變左邊
+pub fn margins_ccw<T: Copy>(m: [T; 4]) -> [T; 4] {
+    [m[1], m[2], m[3], m[0]]
+}
+
+/// 裁切框跟著圖左右翻
+pub fn margins_flip_h<T: Copy>(m: [T; 4]) -> [T; 4] {
+    [m[2], m[1], m[0], m[3]]
+}
+
+/// 裁切框跟著圖上下翻
+pub fn margins_flip_v<T: Copy>(m: [T; 4]) -> [T; 4] {
+    [m[0], m[3], m[2], m[1]]
+}
+
+fn map_crop(stack: &mut [ImgOpItem], simple: &mut SimpleEdit, f: fn([u32; 4]) -> [u32; 4]) {
+    for item in stack.iter_mut() {
+        if let ImageOperation::Crop(m) = &mut item.operation {
+            *m = f(*m);
+        }
+    }
+    // 正在拉的框也一起轉
+    if let Some(c) = &mut simple.crop {
+        let as_int = c.map(|v| (v * 1_000_000.).round() as u32);
+        *c = f(as_int).map(|v| v as f32 / 1_000_000.);
+    }
+}
+
+fn swap_resize(stack: &mut [ImgOpItem]) {
+    for item in stack.iter_mut() {
+        if let ImageOperation::Resize { dimensions, .. } = &mut item.operation {
+            *dimensions = (dimensions.1, dimensions.0);
+        }
+    }
+}
+
+/// 把看到的圖轉 90 度。翻過的圖，轉的方向在翻轉之前要反過來。
+pub fn rotate(stack: &mut Vec<ImgOpItem>, simple: &mut SimpleEdit, clockwise: bool) {
+    let mut delta = if clockwise { 90 } else { 270 };
+    if flipped(stack) {
+        delta = 360 - delta;
+    }
+    set_rotation(stack, rotation(stack) + delta);
+    map_crop(stack, simple, if clockwise { margins_cw } else { margins_ccw });
+    swap_resize(stack);
+    simple.changed = true;
+}
+
+/// 把看到的圖左右翻（`horizontal`）或上下翻。上下翻等於左右翻再轉 180 度。
+pub fn flip(stack: &mut Vec<ImgOpItem>, simple: &mut SimpleEdit, horizontal: bool) {
+    toggle_flip(stack);
+    if horizontal {
+        map_crop(stack, simple, margins_flip_h);
+    } else {
+        set_rotation(stack, rotation(stack) + 180);
+        map_crop(stack, simple, margins_flip_v);
+    }
+    simple.changed = true;
+}
+
+/// 裁切後、調大小前的圖有多大
+pub fn size_before_resize(stack: &[ImgOpItem], original: (u32, u32)) -> (u32, u32) {
+    let mut dims = original;
+    if matches!(rotation(stack), 90 | 270) {
+        dims = (dims.1, dims.0);
+    }
+    if let Some(ImageOperation::Crop(m)) = stack
+        .iter()
+        .find(|item| item.active && matches!(item.operation, ImageOperation::Crop(_)))
+        .map(|item| &item.operation)
+        && *m != [0, 0, 0, 0]
+    {
+        let window = cropped_range(m, &dims);
+        dims = (window[2].max(1), window[3].max(1));
+    }
+    dims
+}
+
+/// 調大小的百分比，沒調是 100
+pub fn resize_percent(stack: &[ImgOpItem], original: (u32, u32)) -> u32 {
+    let base = size_before_resize(stack, original);
+    stack
+        .iter()
+        .find_map(|item| match item.operation {
+            ImageOperation::Resize { dimensions, .. } if item.active && base.0 > 0 => {
+                Some((dimensions.0 as f32 * 100. / base.0 as f32).round() as u32)
+            }
+            _ => None,
+        })
+        .unwrap_or(100)
+}
+
+pub fn set_resize_percent(stack: &mut Vec<ImgOpItem>, original: (u32, u32), percent: u32) {
+    let index = find(stack, |op| matches!(op, ImageOperation::Resize { .. }));
+    if percent == 100 {
+        if let Some(i) = index {
+            stack.remove(i);
+        }
+        return;
+    }
+    let base = size_before_resize(stack, original);
+    let scale = percent as f32 / 100.;
+    let dimensions = (
+        ((base.0 as f32 * scale).round() as u32).max(1),
+        ((base.1 as f32 * scale).round() as u32).max(1),
+    );
+    match index {
+        Some(i) => {
+            if let ImageOperation::Resize { dimensions: d, .. } = &mut stack[i].operation {
+                *d = dimensions;
+            }
+            stack[i].active = true;
+        }
+        None => insert_ordered(
+            stack,
+            ImageOperation::Resize {
+                dimensions,
+                aspect: true,
+                filter: ScaleFilter::Lanczos3,
+            },
+        ),
+    }
+}
+
+/// 一個像素運算的數值，沒有就是 `none`
+fn pixel_value(
+    stack: &[ImgOpItem],
+    get: impl Fn(&ImageOperation) -> Option<i32>,
+    none: i32,
+) -> i32 {
+    stack
+        .iter()
+        .filter(|item| item.active)
+        .find_map(|item| get(&item.operation))
+        .unwrap_or(none)
+}
+
+/// 設一個像素運算，回到 `none` 就拿掉，堆疊才乾淨（JPEG 才能無損存）
+fn set_pixel_value(
+    stack: &mut Vec<ImgOpItem>,
+    is: impl Fn(&ImageOperation) -> bool,
+    value: i32,
+    none: i32,
+    make: impl Fn(i32) -> ImageOperation,
+) {
+    let index = find(stack, &is);
+    match index {
+        Some(i) if value == none => {
+            stack.remove(i);
+        }
+        Some(i) => {
+            stack[i].operation = make(value);
+            stack[i].active = true;
+        }
+        None if value != none => stack.push(ImgOpItem::new(make(value))),
+        None => {}
+    }
+}
+
+/// 面板上 -100 到 100，換成運算裡的數值
+const BRIGHTNESS_SCALE: f32 = 1.28;
+const CONTRAST_SCALE: f32 = 1.28;
+
+/// 自動調整：最暗、最亮各 0.5% 的地方當成黑和白，把中間拉開。
+/// 已經夠開就回傳 None。
+pub fn auto_levels(histogram: &crate::tone::Histogram) -> Option<crate::tone::Levels> {
+    let luma = &histogram.0[0];
+    let total: u64 = luma.iter().map(|&c| c as u64).sum();
+    if total == 0 {
+        return None;
+    }
+    let clip = (total as f64 * 0.005) as u64;
+    let mut sum = 0;
+    let mut black = 0u8;
+    for (v, &c) in luma.iter().enumerate() {
+        sum += c as u64;
+        if sum > clip {
+            black = v as u8;
+            break;
+        }
+    }
+    let mut sum = 0;
+    let mut white = 255u8;
+    for (v, &c) in luma.iter().enumerate().rev() {
+        sum += c as u64;
+        if sum > clip {
+            white = v as u8;
+            break;
+        }
+    }
+    if white <= black.saturating_add(16) || (black <= 3 && white >= 252) {
+        return None;
+    }
+    Some(crate::tone::Levels {
+        black,
+        white,
+        ..Default::default()
+    })
+}
+
+// ===== 存檔 =====
+
+/// JPEG 只轉向、翻轉、裁切時，可以不重新壓縮直接存
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LosslessPlan {
+    pub rotation: i16,
+    pub flip: bool,
+    pub crop: Option<[u32; 4]>,
+}
+
+pub fn is_jpeg(path: &Path) -> bool {
+    path.extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .is_some_and(|e| e == "jpg" || e == "jpeg")
+}
+
+/// 這些編輯能不能不重新壓縮存成 JPEG
+pub fn lossless_plan(state: &OculanteState) -> Option<LosslessPlan> {
+    if !cfg!(feature = "turbo") || state.animated {
+        return None;
+    }
+    let edit = &state.edit_state;
+    if edit.pixel_op_stack.iter().any(|item| item.active)
+        || edit.paint_strokes.iter().any(|s| !s.is_empty())
+    {
+        return None;
+    }
+    let mut plan = LosslessPlan::default();
+    for item in edit.image_op_stack.iter().filter(|item| item.active) {
+        match &item.operation {
+            ImageOperation::Rotate(a) => plan.rotation = a.rem_euclid(360),
+            ImageOperation::Flip(false) => plan.flip = !plan.flip,
+            ImageOperation::Crop(m) if *m == [0, 0, 0, 0] => {}
+            ImageOperation::Crop(m) => plan.crop = Some(*m),
+            _ => return None,
+        }
+    }
+    // 順序要跟預覽一樣：轉向、翻轉、裁切
+    let order: Vec<u8> = edit
+        .image_op_stack
+        .iter()
+        .filter(|item| item.active)
+        .filter_map(|item| order_key(&item.operation))
+        .collect();
+    if !order.is_sorted() {
+        return None;
+    }
+    Some(plan)
+}
+
+/// 檔案的修改時間，存完放回去
+pub fn modified_time(path: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+/// 把修改時間放回去。做不到就算了，圖已經存好了。
+pub fn restore_modified_time(path: &Path, time: Option<std::time::SystemTime>) {
+    let Some(time) = time else {
+        return;
+    };
+    let result = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .and_then(|f| f.set_modified(time));
+    if let Err(e) = result {
+        log::warn!("{} 的修改時間沒能放回去：{e}", path.display());
+    }
+}
+
+/// 存一張編輯過的圖到 `dest`。能無損就無損，否則重新壓縮並帶上原檔的 EXIF。
+/// 修改時間沿用原檔的。回傳給使用者看的訊息。
+pub fn save_edited(
+    image: &DynamicImage,
+    source: Option<&Path>,
+    dest: &Path,
+    plan: Option<&LosslessPlan>,
+    encoders: &Vec<FileEncoder>,
+) -> anyhow::Result<String> {
+    let name = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    #[cfg(feature = "turbo")]
+    if let (Some(plan), Some(source)) = (plan, source)
+        && is_jpeg(source)
+        && is_jpeg(dest)
+    {
+        let time = modified_time(source);
+        crate::image_editing::lossless_jpeg_save(source, dest, plan)?;
+        restore_modified_time(dest, time);
+        _ = thumbnails::generate(dest);
+        return Ok(format!("已存成 {name}（JPEG 無損，畫質不變）"));
+    }
+    #[cfg(not(feature = "turbo"))]
+    let _ = plan;
+    // 修改時間也在這裡面放回去
+    super::save_with_encoding(image, dest, source, encoders)?;
+    Ok(format!("已存成 {name}"))
+}
+
+// ===== 面板 =====
+
+fn section(ui: &mut Ui, title: &str) {
+    ui.add_space(8.);
+    ui.label(RichText::new(title).strong());
+    ui.add_space(2.);
+}
+
+/// 簡單編輯面板，畫在編輯面板裡。改到圖的話把對應的旗標設起來，
+/// 由 `edit_ui` 重新算圖。
+pub fn simple_edit_ui(
+    ui: &mut Ui,
+    state: &mut OculanteState,
+    image_changed: &mut bool,
+    pixels_changed: &mut bool,
+) {
+    let ctx = ui.ctx().clone();
+    let original = state
+        .current_image
+        .as_ref()
+        .map(|img| (img.width(), img.height()))
+        .unwrap_or_default();
+
+    // 簡單編輯不畫筆刷
+    state.edit_state.painting = false;
+
+    ui.horizontal(|ui| {
+        ui.heading("簡單編輯");
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui
+                .button("進階 ▸")
+                .on_hover_text("原本的完整工具：濾鏡、色階、曲線、繪圖、標註等，目前的編輯會保留")
+                .clicked()
+            {
+                if state.edit_state.simple.cropping {
+                    finish_crop(state, false);
+                    *image_changed = true;
+                }
+                state.persistent_settings.advanced_edit = true;
+            }
+        });
+    });
+
+    egui::ScrollArea::vertical()
+        .scroll_source(egui::containers::scroll_area::ScrollSource::ALL)
+        .show(ui, |ui| {
+            ui.vertical_centered_justified(|ui| {
+                crop_section(ui, state, image_changed);
+                transform_section(ui, state, image_changed);
+                resize_section(ui, state, original, image_changed);
+                color_section(ui, state, pixels_changed);
+                ui.add_space(8.);
+                ui.separator();
+                if ui
+                    .button("全部還原")
+                    .on_hover_text("拿掉所有編輯，回到原本的圖（檔案沒有存過就不會變）")
+                    .clicked()
+                {
+                    state.edit_state = Default::default();
+                    *image_changed = true;
+                    *pixels_changed = true;
+                }
+                save_section(ui, state, &ctx);
+            });
+        });
+
+    if state.edit_state.simple.cropping {
+        crop_canvas(
+            &ctx,
+            &mut state.edit_state.simple,
+            &state.image_geometry,
+            state.pointer_over_ui || state.window_was_open,
+            &mut state.edit_state.block_panning,
+        );
+    }
+}
+
+fn crop_section(ui: &mut Ui, state: &mut OculanteState, image_changed: &mut bool) {
+    section(ui, "裁切");
+    let cropping = state.edit_state.simple.cropping;
+    let has_crop = state
+        .edit_state
+        .image_op_stack
+        .iter()
+        .any(|item| matches!(item.operation, ImageOperation::Crop(m) if m != [0, 0, 0, 0]));
+
+    ui.horizontal(|ui| {
+        ui.label("比例");
+        let simple = &mut state.edit_state.simple;
+        let before = (simple.aspect, simple.portrait);
+        egui::ComboBox::from_id_salt("simple_crop_aspect")
+            .selected_text(simple.aspect.label())
+            .show_ui(ui, |ui| {
+                for aspect in CropAspect::ALL {
+                    ui.selectable_value(&mut simple.aspect, aspect, aspect.label());
+                }
+            });
+        if matches!(simple.aspect, CropAspect::FourThree | CropAspect::SixteenNine) {
+            ui.selectable_value(&mut simple.portrait, false, "橫");
+            ui.selectable_value(&mut simple.portrait, true, "直");
+        }
+        if before != (simple.aspect, simple.portrait) && simple.cropping {
+            let dims = state.image_geometry.dimensions;
+            fit_to_aspect(simple, (dims.0 as f32, dims.1 as f32));
+        }
+    });
+
+    if !cropping {
+        let text = if has_crop { "重新調整裁切框" } else { "拉框裁切" };
+        if ui
+            .button(text)
+            .on_hover_text("在圖上按住滑鼠拖曳，框出要留下的範圍")
+            .clicked()
+        {
+            start_crop(state);
+            *image_changed = true;
+        }
+        if has_crop && ui.button("取消裁切").clicked() {
+            state
+                .edit_state
+                .image_op_stack
+                .retain(|item| !matches!(item.operation, ImageOperation::Crop(_)));
+            *image_changed = true;
+        }
+    } else {
+        let text = if state.edit_state.simple.crop.is_some() {
+            "拖曳框的角或邊調整，拖框內移動，框外重拉"
+        } else {
+            "在圖上按住滑鼠拖曳，框出要留下的範圍"
+        };
+        ui.label(RichText::new(text).small());
+        ui.columns(2, |col| {
+            let ready = state.edit_state.simple.crop.is_some();
+            if col[0]
+                .add_enabled(ready, Button::new("套用裁切"))
+                .clicked()
+            {
+                finish_crop(state, true);
+                *image_changed = true;
+            }
+            if col[1].button("取消").clicked() {
+                finish_crop(state, false);
+                *image_changed = true;
+            }
+        });
+    }
+}
+
+fn transform_section(ui: &mut Ui, state: &mut OculanteState, image_changed: &mut bool) {
+    section(ui, "轉向與翻轉");
+    let edit = &mut state.edit_state;
+    ui.columns(2, |col| {
+        if col[0].button("向左轉").clicked() {
+            rotate(&mut edit.image_op_stack, &mut edit.simple, false);
+            *image_changed = true;
+            state.reset_image = true;
+        }
+        if col[1].button("向右轉").clicked() {
+            rotate(&mut edit.image_op_stack, &mut edit.simple, true);
+            *image_changed = true;
+            state.reset_image = true;
+        }
+    });
+    ui.columns(2, |col| {
+        if col[0].button("左右翻轉").clicked() {
+            flip(&mut edit.image_op_stack, &mut edit.simple, true);
+            *image_changed = true;
+        }
+        if col[1].button("上下翻轉").clicked() {
+            flip(&mut edit.image_op_stack, &mut edit.simple, false);
+            *image_changed = true;
+        }
+    });
+    edit.simple.changed = false;
+}
+
+fn resize_section(
+    ui: &mut Ui,
+    state: &mut OculanteState,
+    original: (u32, u32),
+    image_changed: &mut bool,
+) {
+    section(ui, "大小");
+    let stack = &mut state.edit_state.image_op_stack;
+    let mut percent = resize_percent(stack, original);
+    let r = ui.add(
+        Slider::new(&mut percent, 5..=200)
+            .suffix(" %")
+            .text("縮放"),
+    );
+    ui.horizontal(|ui| {
+        for p in [25, 50, 75, 100] {
+            if ui.selectable_label(percent == p, format!("{p}%")).clicked() {
+                percent = p;
+                set_resize_percent(stack, original, p);
+                *image_changed = true;
+            }
+        }
+    });
+    if r.changed() {
+        set_resize_percent(stack, original, percent);
+        *image_changed = true;
+    }
+    let base = size_before_resize(stack, original);
+    let scale = percent as f32 / 100.;
+    ui.label(
+        RichText::new(format!(
+            "存檔大小：{} × {} 像素",
+            ((base.0 as f32 * scale).round() as u32).max(1),
+            ((base.1 as f32 * scale).round() as u32).max(1)
+        ))
+        .small(),
+    );
+}
+
+fn color_section(ui: &mut Ui, state: &mut OculanteState, pixels_changed: &mut bool) {
+    section(ui, "顏色");
+    let stack = &mut state.edit_state.pixel_op_stack;
+
+    let brightness = pixel_value(
+        stack,
+        |op| match op {
+            ImageOperation::Brightness(v) => Some(*v),
+            _ => None,
+        },
+        0,
+    );
+    let mut b = (brightness as f32 / BRIGHTNESS_SCALE).round() as i32;
+    if ui
+        .add(Slider::new(&mut b, -100..=100).text("亮度"))
+        .changed()
+    {
+        set_pixel_value(
+            stack,
+            |op| matches!(op, ImageOperation::Brightness(_)),
+            (b as f32 * BRIGHTNESS_SCALE).round() as i32,
+            0,
+            ImageOperation::Brightness,
+        );
+        *pixels_changed = true;
+    }
+
+    let contrast = pixel_value(
+        stack,
+        |op| match op {
+            ImageOperation::Contrast(v) => Some(*v),
+            _ => None,
+        },
+        0,
+    );
+    let mut c = (contrast as f32 / CONTRAST_SCALE).round() as i32;
+    if ui
+        .add(Slider::new(&mut c, -100..=100).text("對比"))
+        .changed()
+    {
+        set_pixel_value(
+            stack,
+            |op| matches!(op, ImageOperation::Contrast(_)),
+            (c as f32 * CONTRAST_SCALE).round() as i32,
+            0,
+            ImageOperation::Contrast,
+        );
+        *pixels_changed = true;
+    }
+
+    let saturation = pixel_value(
+        stack,
+        |op| match op {
+            ImageOperation::HSV((0, s, 100)) => Some(*s - 100),
+            _ => None,
+        },
+        0,
+    );
+    let mut s = saturation;
+    if ui
+        .add(Slider::new(&mut s, -100..=100).text("飽和度"))
+        .changed()
+    {
+        set_pixel_value(
+            stack,
+            |op| matches!(op, ImageOperation::HSV((0, _, 100))),
+            s,
+            0,
+            |s| ImageOperation::HSV((0, s + 100, 100)),
+        );
+        *pixels_changed = true;
+    }
+
+    let auto = find(stack, |op| matches!(op, ImageOperation::Levels(_)));
+    let text = if auto.is_some() {
+        "取消自動調整"
+    } else {
+        "一鍵自動調整"
+    };
+    if ui
+        .button(text)
+        .on_hover_text("把最暗的地方調成黑、最亮的調成白，灰濛濛的照片會清楚一點")
+        .clicked()
+    {
+        match auto {
+            Some(i) => {
+                stack.remove(i);
+                *pixels_changed = true;
+            }
+            None => {
+                let levels = state
+                    .current_image
+                    .as_deref()
+                    .map(crate::tone::Histogram::of)
+                    .and_then(|h| auto_levels(&h));
+                match levels {
+                    Some(levels) => {
+                        let default = crate::tone::Levels::default();
+                        state
+                            .edit_state
+                            .pixel_op_stack
+                            .push(ImgOpItem::new(ImageOperation::Levels([
+                                levels, default, default, default,
+                            ])));
+                        *pixels_changed = true;
+                    }
+                    None => state.send_message_info("這張的亮暗已經很完整，不用自動調整"),
+                }
+            }
+        }
+    }
+}
+
+fn save_section(ui: &mut Ui, state: &mut OculanteState, ctx: &egui::Context) {
+    section(ui, "存檔");
+    let plan = lossless_plan(state);
+    // 進階面板對 JPEG 會自動放一個沒裁東西的裁切，不算編輯
+    let has_edits = state.edit_state.image_op_stack.iter().any(|item| {
+        item.active && !matches!(item.operation, ImageOperation::Crop([0, 0, 0, 0]))
+    }) || state.edit_state.pixel_op_stack.iter().any(|item| item.active)
+        || state.edit_state.paint_strokes.iter().any(|s| !s.is_empty());
+    let cropping = state.edit_state.simple.cropping;
+    if cropping {
+        ui.label(RichText::new("先按「套用裁切」或「取消」再存檔").small());
+    }
+
+    let encoders = state.volatile_settings.encoding_options.clone();
+    if let Some(p) = state.current_path.clone() {
+        let jpeg_lossless = plan.is_some() && is_jpeg(&p);
+        if has_edits && !cropping {
+            let note = if jpeg_lossless {
+                "這次只有轉向、翻轉、裁切，JPEG 會無損存（畫質不變）。無損裁切會對齊 8～16 像素的格子，邊緣可能多留幾個像素。"
+            } else if is_jpeg(&p) {
+                "JPEG 會重新壓縮一次。"
+            } else {
+                ""
+            };
+            if !note.is_empty() {
+                ui.label(RichText::new(note).small());
+            }
+        }
+
+        // 跟進階面板用同一個提問，開著時快捷鍵不會換圖
+        let modal = Modal::new(window_id::OVERWRITE, ctx);
+        modal.show(
+            "要覆蓋原檔嗎？拍攝日期等 EXIF 資料和檔案修改時間會保留。",
+            |_| {
+                let result = save_edited(
+                    &state.edit_state.result_pixel_op,
+                    Some(&p),
+                    &p,
+                    plan.as_ref(),
+                    &encoders,
+                );
+                match result {
+                    Ok(message) => {
+                        state.send_message_info(&message);
+                        // 檔案變了，重新讀進來，編輯清空
+                        state.edit_state = Default::default();
+                        state.reload();
+                    }
+                    Err(e) => state.send_message_err(&format!("存檔失敗：{e}")),
+                }
+            },
+        );
+
+        let writable = FileEncoder::for_path(&p, &encoders).is_some() || jpeg_lossless;
+        let format = p
+            .extension()
+            .map(|e| e.to_string_lossy().to_uppercase())
+            .unwrap_or_default();
+        if ui
+            .add_enabled(writable && has_edits && !cropping, Button::new("存檔（覆蓋原檔）"))
+            .on_disabled_hover_text(if !writable {
+                format!("沒辦法寫入 {format} 檔，請用「另存新檔」")
+            } else {
+                "還沒有編輯".to_string()
+            })
+            .clicked()
+        {
+            modal.open();
+        }
+    }
+
+    let save_as = ui
+        .add_enabled(!cropping, Button::new("另存新檔…"))
+        .clicked();
+
+    // 系統的存檔視窗
+    #[cfg(feature = "file_open")]
+    if save_as {
+        let image = state.edit_state.result_pixel_op.clone();
+        let source = state.current_path.clone();
+        let start = state.volatile_settings.last_open_directory.clone();
+        let sender = state.message_channel.0.clone();
+        std::thread::spawn(move || {
+            if let Some(dest) = rfd::FileDialog::new().set_directory(start).save_file() {
+                let message =
+                    match save_edited(&image, source.as_deref(), &dest, plan.as_ref(), &encoders) {
+                        Ok(m) => Message::info(&m),
+                        Err(e) => Message::err(&format!("存檔失敗：{e}")),
+                    };
+                _ = sender.send(message);
+                crate::utils::request_repaint();
+            }
+        });
+    }
+
+    // Oculante 自己的存檔視窗
+    #[cfg(not(feature = "file_open"))]
+    if save_as {
+        open_popup(ctx, Id::new(window_id::SAVE));
+    }
+
+    #[cfg(not(feature = "file_open"))]
+    if is_popup_open(ctx, Id::new(window_id::SAVE)) {
+        let keys = encoders.iter().map(|e| e.ext()).collect::<Vec<_>>();
+        let key_slice = keys.iter().map(|k| k.as_str()).collect::<Vec<_>>();
+        let sender = state.message_channel.0.clone();
+        let image = &state.edit_state.result_pixel_op;
+        let source = state.current_path.clone();
+        filebrowser::browse_modal(
+            true,
+            key_slice.as_slice(),
+            &mut state.volatile_settings,
+            |dest: &PathBuf| {
+                let message =
+                    match save_edited(image, source.as_deref(), dest, plan.as_ref(), &encoders) {
+                        Ok(m) => Message::info(&m),
+                        Err(e) => Message::err(&format!("存檔失敗：{e}")),
+                    };
+                _ = sender.send(message);
+            },
+            ctx,
+            Id::new(window_id::SAVE),
+        );
+    }
+}
+
+// ===== 拉框裁切 =====
+
+/// 開始拉框：已經有裁切就從那個框開始，先把裁切和調大小關掉，看得到整張圖
+pub fn start_crop(state: &mut OculanteState) {
+    let edit = &mut state.edit_state;
+    let simple = &mut edit.simple;
+    simple.crop = None;
+    simple.drag = None;
+    simple.paused.clear();
+    for item in edit.image_op_stack.iter_mut() {
+        match item.operation {
+            ImageOperation::Crop(m) => {
+                if item.active && m != [0, 0, 0, 0] {
+                    simple.crop = Some(m.map(|v| v as f32 / 10000.));
+                }
+                simple.paused.push((item.id, item.active));
+                item.active = false;
+            }
+            ImageOperation::Resize { .. } => {
+                simple.paused.push((item.id, item.active));
+                item.active = false;
+            }
+            _ => {}
+        }
+    }
+    simple.cropping = true;
+    // 整張圖放進視窗
+    state.reset_image = true;
+}
+
+/// 結束拉框。`apply` 把框存成裁切，否則照原樣。
+pub fn finish_crop(state: &mut OculanteState, apply: bool) {
+    let original = state
+        .current_image
+        .as_ref()
+        .map(|img| (img.width(), img.height()))
+        .unwrap_or_default();
+    let edit = &mut state.edit_state;
+    let simple = &mut edit.simple;
+    for (id, active) in simple.paused.drain(..) {
+        if let Some(item) = edit.image_op_stack.iter_mut().find(|item| item.id == id) {
+            item.active = active;
+        }
+    }
+    simple.cropping = false;
+    simple.drag = None;
+    let crop = simple.crop.take();
+    edit.block_panning = false;
+    state.reset_image = true;
+    if !apply {
+        return;
+    }
+    let Some(crop) = crop else {
+        return;
+    };
+    // 調大小照原本的百分比
+    let percent = resize_percent(&edit.image_op_stack, original);
+    let margins = crop.map(|v| (v.clamp(0., 1.) * 10000.).round() as u32);
+    match find(&edit.image_op_stack, |op| matches!(op, ImageOperation::Crop(_))) {
+        Some(i) => {
+            edit.image_op_stack[i].operation = ImageOperation::Crop(margins);
+            edit.image_op_stack[i].active = true;
+        }
+        None => insert_ordered(&mut edit.image_op_stack, ImageOperation::Crop(margins)),
+    }
+    if percent != 100 {
+        set_resize_percent(&mut edit.image_op_stack, original, percent);
+    }
+}
+
+/// 框的四邊，0 到 1：左、上、右、下
+fn crop_rect(m: [f32; 4]) -> Rect {
+    Rect::from_min_max(pos2(m[0], m[1]), pos2(1. - m[2], 1. - m[3]))
+}
+
+fn rect_margins(r: Rect) -> [f32; 4] {
+    [r.min.x, r.min.y, 1. - r.max.x, 1. - r.max.y]
+}
+
+/// 照比例改框，中心不動，放不下就縮小。`dims` 是圖的像素大小。
+fn fit_to_aspect(simple: &mut SimpleEdit, dims: (f32, f32)) {
+    let Some(ratio) = simple.aspect.ratio(dims, simple.portrait) else {
+        return;
+    };
+    if dims.0 <= 0. || dims.1 <= 0. {
+        return;
+    }
+    let rect = simple
+        .crop
+        .map(crop_rect)
+        .unwrap_or(Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)));
+    // 換成像素算比例
+    let (w, h) = (rect.width() * dims.0, rect.height() * dims.1);
+    let (mut nw, mut nh) = if w / h > ratio {
+        (h * ratio, h)
+    } else {
+        (w, w / ratio)
+    };
+    // 新框是整張圖時，直接用整張圖裡最大的
+    if simple.crop.is_none() {
+        let (fw, fh) = if dims.0 / dims.1 > ratio {
+            (dims.1 * ratio, dims.1)
+        } else {
+            (dims.0, dims.0 / ratio)
+        };
+        nw = fw;
+        nh = fh;
+    }
+    let center = rect.center();
+    let half = vec2(nw / dims.0 / 2., nh / dims.1 / 2.);
+    let mut new = Rect::from_center_size(center, half * 2.);
+    // 推回圖裡面
+    new = new.translate(vec2(
+        (-new.min.x).max(0.) - (new.max.x - 1.).max(0.),
+        (-new.min.y).max(0.) - (new.max.y - 1.).max(0.),
+    ));
+    simple.crop = Some(rect_margins(new));
+}
+
+/// 從 `anchor` 拉到 `p` 的框，照比例，不超出圖。都是 0 到 1。
+pub fn drag_rect(anchor: Pos2, p: Pos2, ratio: Option<f32>, dims: (f32, f32)) -> Rect {
+    let p = pos2(p.x.clamp(0., 1.), p.y.clamp(0., 1.));
+    let Some(ratio) = ratio else {
+        return Rect::from_two_pos(anchor, p);
+    };
+    // 像素
+    let dx = (p.x - anchor.x) * dims.0;
+    let dy = (p.y - anchor.y) * dims.1;
+    let mut w = dx.abs().max(dy.abs() * ratio);
+    let mut h = w / ratio;
+    // 往拉的方向最多到圖邊
+    let room_x = if dx >= 0. { (1. - anchor.x) * dims.0 } else { anchor.x * dims.0 };
+    let room_y = if dy >= 0. { (1. - anchor.y) * dims.1 } else { anchor.y * dims.1 };
+    if w > room_x {
+        w = room_x;
+        h = w / ratio;
+    }
+    if h > room_y {
+        h = room_y;
+        w = h * ratio;
+    }
+    let end = pos2(
+        anchor.x + w / dims.0 * dx.signum(),
+        anchor.y + h / dims.1 * if dy == 0. { 1. } else { dy.signum() },
+    );
+    Rect::from_two_pos(anchor, end)
+}
+
+const HANDLE_REACH: f32 = 10.;
+
+/// 滑鼠在框的哪裡：角、邊、裡面，都不是就沒有
+fn hit(rect_screen: Rect, pos: Pos2) -> Option<CropDrag> {
+    let corners = [
+        rect_screen.left_top(),
+        rect_screen.right_top(),
+        rect_screen.right_bottom(),
+        rect_screen.left_bottom(),
+    ];
+    if let Some(i) = corners.iter().position(|c| c.distance(pos) < HANDLE_REACH) {
+        return Some(CropDrag::Corner(i));
+    }
+    let within_x = pos.x > rect_screen.left() && pos.x < rect_screen.right();
+    let within_y = pos.y > rect_screen.top() && pos.y < rect_screen.bottom();
+    if within_x && (pos.y - rect_screen.top()).abs() < HANDLE_REACH {
+        return Some(CropDrag::Edge(0));
+    }
+    if within_y && (pos.x - rect_screen.right()).abs() < HANDLE_REACH {
+        return Some(CropDrag::Edge(1));
+    }
+    if within_x && (pos.y - rect_screen.bottom()).abs() < HANDLE_REACH {
+        return Some(CropDrag::Edge(2));
+    }
+    if within_y && (pos.x - rect_screen.left()).abs() < HANDLE_REACH {
+        return Some(CropDrag::Edge(3));
+    }
+    rect_screen
+        .contains(pos)
+        .then_some(CropDrag::Move(Vec2::ZERO))
+}
+
+/// 圖上的拉框：滑鼠和畫出來的框。座標用圖的 0 到 1，跟著縮放和平移換算。
+fn crop_canvas(
+    ctx: &egui::Context,
+    simple: &mut SimpleEdit,
+    geo: &ImageGeometry,
+    pointer_over_ui: bool,
+    block_panning: &mut bool,
+) {
+    let dims = (geo.dimensions.0 as f32, geo.dimensions.1 as f32);
+    if dims.0 <= 0. || dims.1 <= 0. || geo.scale <= 0. {
+        return;
+    }
+    let origin = pos2(geo.offset.x, geo.offset.y);
+    let size = vec2(dims.0 * geo.scale, dims.1 * geo.scale);
+    let to_screen = |p: Pos2| origin + vec2(p.x * size.x, p.y * size.y);
+    let to_image = |p: Pos2| pos2((p.x - origin.x) / size.x, (p.y - origin.y) / size.y);
+    let ratio = simple.aspect.ratio(dims, simple.portrait);
+
+    let (hover, pressed, down, released, middle) = ctx.input(|i| {
+        (
+            i.pointer.hover_pos(),
+            i.pointer.primary_pressed(),
+            i.pointer.primary_down(),
+            i.pointer.primary_released(),
+            i.pointer.button_down(egui::PointerButton::Middle),
+        )
+    });
+    // 拉框時左鍵不拖圖，中鍵照樣可以拖
+    *block_panning = !middle;
+
+    let rect_screen = simple
+        .crop
+        .map(crop_rect)
+        .map(|r| Rect::from_min_max(to_screen(r.min), to_screen(r.max)));
+
+    if let Some(pos) = hover {
+        if pressed && !pointer_over_ui {
+            let p = to_image(pos);
+            simple.drag = match rect_screen.and_then(|r| hit(r, pos)) {
+                Some(CropDrag::Move(_)) => {
+                    let r = crop_rect(simple.crop.unwrap_or_default());
+                    Some(CropDrag::Move(p - r.min))
+                }
+                Some(other) => Some(other),
+                None if p.x >= -0.02 && p.x <= 1.02 && p.y >= -0.02 && p.y <= 1.02 => {
+                    Some(CropDrag::New(pos2(p.x.clamp(0., 1.), p.y.clamp(0., 1.))))
+                }
+                None => None,
+            };
+        }
+
+        if down && let Some(drag) = simple.drag {
+            let p = to_image(pos);
+            let current = simple.crop.map(crop_rect);
+            let new = match drag {
+                // 按一下沒拖不算，原本的框留著
+                CropDrag::New(anchor) if (to_screen(anchor) - pos).length() < 4. => None,
+                CropDrag::New(anchor) => Some(drag_rect(anchor, p, ratio, dims)),
+                CropDrag::Corner(i) => current.map(|r| {
+                    let opposite = [r.right_bottom(), r.left_bottom(), r.left_top(), r.right_top()][i];
+                    drag_rect(opposite, p, ratio, dims)
+                }),
+                CropDrag::Edge(i) => current.map(|r| drag_edge(r, i, p, ratio, dims)),
+                CropDrag::Move(grab) => current.map(|r| {
+                    let size = r.size();
+                    let min = pos2(
+                        (p.x - grab.x).clamp(0., 1. - size.x),
+                        (p.y - grab.y).clamp(0., 1. - size.y),
+                    );
+                    Rect::from_min_size(min, size)
+                }),
+            };
+            if let Some(new) = new {
+                simple.crop = Some(rect_margins(new));
+            }
+            ctx.request_repaint();
+        }
+
+        if !pointer_over_ui {
+            let icon = match simple.drag.or_else(|| rect_screen.and_then(|r| hit(r, pos))) {
+                Some(CropDrag::Corner(0 | 2)) => CursorIcon::ResizeNwSe,
+                Some(CropDrag::Corner(_)) => CursorIcon::ResizeNeSw,
+                Some(CropDrag::Edge(0 | 2)) => CursorIcon::ResizeVertical,
+                Some(CropDrag::Edge(_)) => CursorIcon::ResizeHorizontal,
+                Some(CropDrag::Move(_)) => CursorIcon::Move,
+                _ => CursorIcon::Crosshair,
+            };
+            ctx.set_cursor_icon(icon);
+        }
+    }
+
+    if released && simple.drag.is_some() {
+        simple.drag = None;
+        // 太小的框當成點了一下，不算
+        if let Some(r) = simple.crop.map(crop_rect)
+            && (r.width() * size.x < 4. || r.height() * size.y < 4.)
+        {
+            simple.crop = None;
+        }
+    }
+
+    // 畫：框外變暗、框線、三等分線、角的把手、大小
+    let painter = ctx
+        .layer_painter(egui::LayerId::new(egui::Order::Middle, Id::new("simple_crop")))
+        .with_clip_rect(crate::image_editing::canvas_rect(ctx));
+    let image_screen = Rect::from_min_size(origin, size);
+    let shade = opacity(BLACK, Opacity::Half);
+    let Some(r) = simple.crop.map(crop_rect) else {
+        painter.rect_filled(image_screen, 0., opacity(BLACK, Opacity::Light));
+        painter.text(
+            image_screen.center(),
+            Align2::CENTER_CENTER,
+            "按住滑鼠拖曳，框出要留下的範圍",
+            FontId::proportional(16.),
+            WHITE,
+        );
+        return;
+    };
+    let r = Rect::from_min_max(to_screen(r.min), to_screen(r.max));
+    for part in [
+        Rect::from_min_max(image_screen.min, pos2(image_screen.max.x, r.min.y)),
+        Rect::from_min_max(pos2(image_screen.min.x, r.max.y), image_screen.max),
+        Rect::from_min_max(pos2(image_screen.min.x, r.min.y), pos2(r.min.x, r.max.y)),
+        Rect::from_min_max(pos2(r.max.x, r.min.y), pos2(image_screen.max.x, r.max.y)),
+    ] {
+        if part.is_positive() {
+            painter.rect_filled(part, 0., shade);
+        }
+    }
+    let thirds = Stroke::new(1., opacity(WHITE, Opacity::Light));
+    for t in [1. / 3., 2. / 3.] {
+        let x = r.min.x + r.width() * t;
+        let y = r.min.y + r.height() * t;
+        painter.line_segment([pos2(x, r.min.y), pos2(x, r.max.y)], thirds);
+        painter.line_segment([pos2(r.min.x, y), pos2(r.max.x, y)], thirds);
+    }
+    painter.rect_stroke(r, 0., Stroke::new(3., opacity(BLACK, Opacity::Half)), StrokeKind::Outside);
+    painter.rect_stroke(r, 0., Stroke::new(1.5, WHITE), StrokeKind::Middle);
+    for c in [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()] {
+        let handle = Rect::from_center_size(c, vec2(10., 10.));
+        painter.rect_filled(handle, 1., WHITE);
+        painter.rect_stroke(handle, 1., Stroke::new(1., BLACK), StrokeKind::Outside);
+    }
+    let px = (
+        (r.width() / geo.scale).round() as u32,
+        (r.height() / geo.scale).round() as u32,
+    );
+    let label_pos = pos2(r.min.x + 4., (r.min.y - 4.).max(image_screen.min.y + 16.));
+    let galley = painter.layout_no_wrap(
+        format!("{} × {}", px.0, px.1),
+        FontId::proportional(13.),
+        WHITE,
+    );
+    let bg = Rect::from_min_size(label_pos - vec2(0., galley.size().y), galley.size()).expand(3.);
+    painter.rect_filled(bg, 3., opacity(BLACK, Opacity::Strong));
+    painter.galley(bg.min + vec2(3., 3.), galley, WHITE);
+}
+
+/// 拖一條邊。照比例時另一個方向從中間跟著變。
+fn drag_edge(r: Rect, edge: usize, p: Pos2, ratio: Option<f32>, dims: (f32, f32)) -> Rect {
+    let p = pos2(p.x.clamp(0., 1.), p.y.clamp(0., 1.));
+    let mut n = r;
+    let min_size = 0.005;
+    match edge {
+        0 => n.min.y = p.y.min(r.max.y - min_size),
+        1 => n.max.x = p.x.max(r.min.x + min_size),
+        2 => n.max.y = p.y.max(r.min.y + min_size),
+        _ => n.min.x = p.x.min(r.max.x - min_size),
+    }
+    let Some(ratio) = ratio else {
+        return n;
+    };
+    let center = n.center();
+    if edge % 2 == 0 {
+        // 高變了，寬跟著
+        let mut h = n.height() * dims.1;
+        let mut w = h * ratio;
+        if w > dims.0 {
+            w = dims.0;
+            h = w / ratio;
+        }
+        let half_w = w / dims.0 / 2.;
+        let cx = center.x.clamp(half_w, 1. - half_w);
+        let (top, bottom) = if edge == 0 {
+            (n.max.y - h / dims.1, n.max.y)
+        } else {
+            (n.min.y, n.min.y + h / dims.1)
+        };
+        Rect::from_min_max(pos2(cx - half_w, top), pos2(cx + half_w, bottom))
+    } else {
+        let mut w = n.width() * dims.0;
+        let mut h = w / ratio;
+        if h > dims.1 {
+            h = dims.1;
+            w = h * ratio;
+        }
+        let half_h = h / dims.1 / 2.;
+        let cy = center.y.clamp(half_h, 1. - half_h);
+        let (left, right) = if edge == 3 {
+            (n.max.x - w / dims.0, n.max.x)
+        } else {
+            (n.min.x, n.min.x + w / dims.0)
+        };
+        Rect::from_min_max(pos2(left, cy - half_h), pos2(right, cy + half_h))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stack_of(ops: &[ImageOperation]) -> Vec<ImgOpItem> {
+        ops.iter().cloned().map(ImgOpItem::new).collect()
+    }
+
+    fn ops(stack: &[ImgOpItem]) -> Vec<ImageOperation> {
+        stack.iter().map(|i| i.operation.clone()).collect()
+    }
+
+    /// 轉四次右轉回到原樣，裁切框也回到原位
+    #[test]
+    fn four_right_turns_are_none() {
+        let mut stack = stack_of(&[ImageOperation::Crop([1000, 2000, 3000, 500])]);
+        let mut simple = SimpleEdit::default();
+        for _ in 0..4 {
+            rotate(&mut stack, &mut simple, true);
+        }
+        assert_eq!(ops(&stack), vec![ImageOperation::Crop([1000, 2000, 3000, 500])]);
+    }
+
+    /// 右轉一次：轉向排在裁切前面，裁切框的左邊變上面
+    #[test]
+    fn a_right_turn_goes_before_the_crop() {
+        let mut stack = stack_of(&[ImageOperation::Crop([1000, 2000, 3000, 500])]);
+        let mut simple = SimpleEdit::default();
+        rotate(&mut stack, &mut simple, true);
+        assert_eq!(
+            ops(&stack),
+            vec![
+                ImageOperation::Rotate(90),
+                ImageOperation::Crop([500, 1000, 2000, 3000])
+            ]
+        );
+        rotate(&mut stack, &mut simple, false);
+        assert_eq!(ops(&stack), vec![ImageOperation::Crop([1000, 2000, 3000, 500])]);
+    }
+
+    /// 翻過的圖，看到的右轉在堆疊裡是左轉
+    #[test]
+    fn a_turn_after_a_flip_goes_the_other_way() {
+        let mut stack = vec![];
+        let mut simple = SimpleEdit::default();
+        flip(&mut stack, &mut simple, true);
+        rotate(&mut stack, &mut simple, true);
+        assert_eq!(
+            ops(&stack),
+            vec![ImageOperation::Rotate(270), ImageOperation::Flip(false)]
+        );
+    }
+
+    /// 上下翻是左右翻加轉 180 度，兩次就沒了
+    #[test]
+    fn two_vertical_flips_are_none() {
+        let mut stack = vec![];
+        let mut simple = SimpleEdit::default();
+        flip(&mut stack, &mut simple, false);
+        assert_eq!(
+            ops(&stack),
+            vec![ImageOperation::Rotate(180), ImageOperation::Flip(false)]
+        );
+        flip(&mut stack, &mut simple, false);
+        assert!(stack.is_empty());
+    }
+
+    /// 堆疊算出來的圖，跟直接對看到的圖做的一樣
+    #[test]
+    fn the_stack_shows_what_was_asked_for() {
+        use image::{GenericImageView, RgbaImage, imageops};
+        let mut img = RgbaImage::new(3, 2);
+        for (x, y, p) in img.enumerate_pixels_mut() {
+            *p = image::Rgba([x as u8 * 50, y as u8 * 50, 0, 255]);
+        }
+        // 右轉、左右翻、上下翻、左轉，一步一步做
+        let mut expected = img.clone();
+        expected = imageops::rotate90(&expected);
+        expected = imageops::flip_horizontal(&expected);
+        expected = imageops::flip_vertical(&expected);
+        expected = imageops::rotate270(&expected);
+
+        let mut stack = vec![];
+        let mut simple = SimpleEdit::default();
+        rotate(&mut stack, &mut simple, true);
+        flip(&mut stack, &mut simple, true);
+        flip(&mut stack, &mut simple, false);
+        rotate(&mut stack, &mut simple, false);
+
+        let mut result = DynamicImage::ImageRgba8(img);
+        for item in &stack {
+            item.operation.process_image(&mut result).unwrap();
+        }
+        assert_eq!(result.dimensions(), expected.dimensions());
+        assert_eq!(result.to_rgba8(), expected);
+    }
+
+    /// 裁切跟著轉：先裁再轉，跟先轉再用轉過的框裁一樣
+    #[test]
+    fn the_crop_turns_with_the_image() {
+        use image::{GenericImageView, RgbaImage, imageops};
+        let mut img = RgbaImage::new(10, 10);
+        for (x, y, p) in img.enumerate_pixels_mut() {
+            *p = image::Rgba([x as u8 * 20, y as u8 * 20, 0, 255]);
+        }
+        // 左邊留掉 2 格、上面 1 格
+        let mut stack = stack_of(&[ImageOperation::Crop([2000, 1000, 0, 0])]);
+        let mut simple = SimpleEdit::default();
+        rotate(&mut stack, &mut simple, true);
+        let expected = imageops::rotate90(&imageops::crop_imm(&img, 2, 1, 8, 9).to_image());
+
+        let mut result = DynamicImage::ImageRgba8(img);
+        for item in &stack {
+            item.operation.process_image(&mut result).unwrap();
+        }
+        assert_eq!(result.dimensions(), expected.dimensions());
+        assert_eq!(result.to_rgba8(), expected);
+    }
+
+    #[test]
+    fn resize_keeps_its_percentage_after_a_crop() {
+        let original = (1000, 500);
+        let mut stack = vec![];
+        set_resize_percent(&mut stack, original, 50);
+        assert_eq!(resize_percent(&stack, original), 50);
+        assert!(matches!(
+            stack[0].operation,
+            ImageOperation::Resize {
+                dimensions: (500, 250),
+                ..
+            }
+        ));
+        set_resize_percent(&mut stack, original, 100);
+        assert!(stack.is_empty());
+    }
+
+    #[test]
+    fn a_square_drag_stays_square_and_inside() {
+        let dims = (200., 100.);
+        let r = drag_rect(pos2(0.5, 0.5), pos2(1.5, 1.5), Some(1.), dims);
+        // 往右下最多 50 像素高，寬也是 50 像素
+        assert!((r.width() * dims.0 - r.height() * dims.1).abs() < 0.01, "{r:?}");
+        assert!(r.max.x <= 1. && r.max.y <= 1., "{r:?}");
+        let free = drag_rect(pos2(0.2, 0.2), pos2(0.1, 0.9), None, dims);
+        assert_eq!(free, Rect::from_min_max(pos2(0.1, 0.2), pos2(0.2, 0.9)));
+    }
+
+    #[test]
+    fn auto_levels_stretches_a_grey_image() {
+        let mut bins = [[0u32; 256]; 4];
+        for v in 60..=180 {
+            bins[0][v] = 100;
+        }
+        let levels = auto_levels(&crate::tone::Histogram(bins)).unwrap();
+        assert!(levels.black >= 60 && levels.black < 70, "{levels:?}");
+        assert!(levels.white <= 180 && levels.white > 170, "{levels:?}");
+        // 已經從黑到白的不動
+        let mut full = [[0u32; 256]; 4];
+        for v in 0..=255 {
+            full[0][v] = 100;
+        }
+        assert!(auto_levels(&crate::tone::Histogram(full)).is_none());
+    }
+
+    #[test]
+    fn only_turns_flips_and_crops_are_lossless() {
+        let mut state = OculanteState::default();
+        state.edit_state.image_op_stack = stack_of(&[
+            ImageOperation::Rotate(90),
+            ImageOperation::Flip(false),
+            ImageOperation::Crop([100, 0, 0, 100]),
+        ]);
+        let plan = lossless_plan(&state);
+        if cfg!(feature = "turbo") {
+            assert_eq!(
+                plan,
+                Some(LosslessPlan {
+                    rotation: 90,
+                    flip: true,
+                    crop: Some([100, 0, 0, 100])
+                })
+            );
+        } else {
+            assert_eq!(plan, None);
+        }
+        state.edit_state.pixel_op_stack = stack_of(&[ImageOperation::Brightness(10)]);
+        assert_eq!(lossless_plan(&state), None);
+    }
+}

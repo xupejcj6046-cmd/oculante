@@ -13,6 +13,8 @@ mod top_bar;
 pub use top_bar::*;
 mod edit_ui;
 pub use edit_ui::edit_ui;
+pub(crate) mod simple_edit;
+pub use simple_edit::SimpleEdit;
 pub(crate) mod annotate;
 mod colors;
 pub use colors::*;
@@ -485,7 +487,7 @@ fn parse_icon_plus_text(line: &str) -> (Option<String>, String) {
 }
 
 fn measure_ui(ui: &mut Ui, state: &mut OculanteState) {
-    ui.styled_collapsing("Measure", |ui| {
+    ui.styled_collapsing("測量", |ui| {
         ui.vertical_centered_justified(|ui| {
             dark_panel(ui, |ui| {
                 annotate::select_button(ui, true);
@@ -568,7 +570,7 @@ fn measure_ui(ui: &mut Ui, state: &mut OculanteState) {
             });
         });
 
-        ui.label("Drag over the image with the right mouse button.");
+        ui.label("在圖上按住右鍵拖曳來測量。");
 
         // only the measurement itself, the other operations have their place in the edit panel
         for op in &mut state.edit_state.image_op_stack {
@@ -638,14 +640,20 @@ pub fn scrubber_ui(state: &mut OculanteState, ui: &mut Ui) {
 pub fn drag_area(ui: &mut Ui, state: &mut OculanteState) {
     // There is no mouse position to move the window with
     #[cfg(any(target_os = "netbsd", target_os = "freebsd"))]
-    let _ = (ui, state);
+    let _ = &state;
+    let r = ui.interact(
+        ui.available_rect_before_wrap(),
+        Id::new("drag"),
+        Sense::click_and_drag(),
+    );
+    // 雙擊工具列空白處：最大化／還原，跟一般 Windows 視窗一樣
+    if r.double_clicked() {
+        let maximized = ui.ctx().input(|i| i.viewport().maximized).unwrap_or(false);
+        ui.ctx()
+            .send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+    }
     #[cfg(not(any(target_os = "netbsd", target_os = "freebsd")))]
     if state.persistent_settings.borderless {
-        let r = ui.interact(
-            ui.available_rect_before_wrap(),
-            Id::new("drag"),
-            Sense::click_and_drag(),
-        );
 
         if r.dragged() {
             ui.ctx().request_repaint();
@@ -757,6 +765,10 @@ fn save_with_encoding(
     let encoding_options = FileEncoder::matching_variant(path, encoders);
     // read before saving, the source may be the file that is overwritten
     let exif = source.and_then(raw_exif);
+    // 修改時間沿用原檔的，相簿和排序才不會因為編輯而亂掉
+    let modified = source
+        .and_then(simple_edit::modified_time)
+        .or_else(|| simple_edit::modified_time(path));
     encoding_options.save(image, path)?;
     debug!("Saved to {}", path.display());
     if exif.is_some() {
@@ -764,6 +776,7 @@ fn save_with_encoding(
     } else {
         debug!("No raw exif");
     }
+    simple_edit::restore_modified_time(path, modified);
     thumbnails::generate(path)?;
     Ok(())
 }
@@ -871,12 +884,12 @@ impl Modal {
                     ui.style_mut().visuals.widgets.inactive.fg_stroke = Stroke::new(1., WHITE);
                     ui.style_mut().visuals.widgets.hovered.weak_bg_fill =
                         opacity(RED, Opacity::Strong);
-                    if ui.styled_button("Yes").clicked() {
+                    if ui.styled_button("確定").clicked() {
                         ui.scope(add_contents);
                         self.close();
                     }
                 });
-                if ui.styled_button("Cancel").clicked() {
+                if ui.styled_button("取消").clicked() {
                     self.close();
                 }
             });

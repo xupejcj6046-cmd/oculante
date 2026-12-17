@@ -133,7 +133,24 @@ pub fn edit_ui(ui: &mut egui::Ui, state: &mut OculanteState) {
         .max_size(500.)
         .show_separator_line(true)
         .show(ui, |ui| {
-
+            // 工具列的轉向改了編輯
+            if std::mem::take(&mut state.edit_state.simple.changed) {
+                image_changed = true;
+            }
+            let advanced = state.persistent_settings.advanced_edit;
+            if !advanced {
+                crate::ui::simple_edit::simple_edit_ui(ui, state, &mut image_changed, &mut pixels_changed);
+            }
+            if advanced {
+            ui.horizontal(|ui| {
+                ui.heading("進階編輯");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("◂ 簡單編輯").on_hover_text("回到常用功能，目前的編輯會保留").clicked() {
+                        state.persistent_settings.advanced_edit = false;
+                        state.edit_state.painting = false;
+                    }
+                });
+            });
 
             let open = ui.ctx().data(|r|r.get_temp::<bool>("filter_open".into()));
 
@@ -145,7 +162,7 @@ pub fn edit_ui(ui: &mut egui::Ui, state: &mut OculanteState) {
             ui.scope(|ui| {
                 ui.style_mut().visuals.collapsing_header_frame = true;
                 ui.style_mut().visuals.indent_has_left_vline = false;
-                CollapsingHeader::new("Filters")
+                CollapsingHeader::new("加入濾鏡")
                     .icon(caret_icon)
                     .open(open)
                     .show_unindented(ui, |ui| {
@@ -153,7 +170,7 @@ pub fn edit_ui(ui: &mut egui::Ui, state: &mut OculanteState) {
 
                             ui.add(
                                 TextEdit::singleline(&mut filter_search_term)
-                                    .hint_text(format!("{SEARCH} Search filters"))
+                                    .hint_text(format!("{SEARCH} 搜尋濾鏡"))
                                     .min_size(vec2(0., BUTTON_HEIGHT_SMALL))
                                     .desired_width(ui.available_width())
                                     .vertical_align(Align::Center),
@@ -247,11 +264,11 @@ pub fn edit_ui(ui: &mut egui::Ui, state: &mut OculanteState) {
                             }
 
                     let (fill, text) = selection_colors(ui);
-                    let stop = RichText::new("Stop painting").color(text);
+                    let stop = RichText::new("停止繪圖").color(text);
                     if ui.add(egui::Button::new(stop).fill(fill)).clicked() {
                         state.edit_state.painting = false;
                     }
-                } else if ui.button("Paint mode").clicked() {
+                } else if ui.button("繪圖模式").clicked() {
                     state.edit_state.painting = true;
                     // the mouse is for one of them
                     state.edit_state.annotate.tool = None;
@@ -260,18 +277,18 @@ pub fn edit_ui(ui: &mut egui::Ui, state: &mut OculanteState) {
 
             if state.edit_state.painting {
                 egui::Grid::new("paint").show(ui, |ui| {
-                    ui.label("📜 Keep history");
+                    ui.label("保留每一筆");
                     ui.styled_checkbox(&mut state.edit_state.non_destructive_painting, "")
                         .on_hover_text("Keeps all strokes in the list, to change or delete them later.");
                     ui.end_row();
 
                     if let Some(stroke) = state.edit_state.paint_strokes.last_mut()
                         && stroke.is_empty() {
-                            ui.label("Color");
-                            ui.label("Fade");
-                            ui.label("Flip");
-                            ui.label("Width");
-                            ui.label("Brush");
+                            ui.label("顏色");
+                            ui.label("淡出");
+                            ui.label("翻轉");
+                            ui.label("粗細");
+                            ui.label("筆刷");
                             ui.end_row();
 
                             stroke_ui(stroke, &state.edit_state.brushes, ui);
@@ -288,13 +305,13 @@ pub fn edit_ui(ui: &mut egui::Ui, state: &mut OculanteState) {
                 {
                     ui.separator();
                     ui.horizontal(|ui| {
-                        ui.label("Strokes");
+                        ui.label("筆畫");
                         if ui.button("↩").clicked() {
                             let _ = state.edit_state.paint_strokes.pop();
                             let _ = state.edit_state.paint_strokes.pop();
                             pixels_changed = true;
                         }
-                        if ui.button("Clear all").clicked() {
+                        if ui.button("全部清除").clicked() {
                             state.edit_state.paint_strokes.clear();
                             pixels_changed = true;
                         }
@@ -310,12 +327,12 @@ pub fn edit_ui(ui: &mut egui::Ui, state: &mut OculanteState) {
                             if ui
                                 .vertical(|ui| {
                                     egui::Grid::new("stroke").show(ui, |ui| {
-                                        ui.label("Color");
-                                        ui.label("Fade");
-                                        ui.label("Flip");
-                                        ui.label("Width");
-                                        ui.label("Brush");
-                                        ui.label("Del");
+                                        ui.label("顏色");
+                                        ui.label("淡出");
+                                        ui.label("翻轉");
+                                        ui.label("粗細");
+                                        ui.label("筆刷");
+                                        ui.label("刪");
                                         ui.end_row();
 
                                         for (i, stroke) in
@@ -403,7 +420,7 @@ pub fn edit_ui(ui: &mut egui::Ui, state: &mut OculanteState) {
                 }
             }
 
-            if ui.styled_checkbox(&mut state.edit_state.skip_processing, "Disable all edits").changed() {
+            if ui.styled_checkbox(&mut state.edit_state.skip_processing, "暫時關掉所有編輯").changed() {
                 if state.edit_state.skip_processing {
                     state.edit_state.result_pixel_op = Default::default();
                         state.send_frame(crate::utils::Frame::UpdateTexture);
@@ -413,8 +430,8 @@ pub fn edit_ui(ui: &mut egui::Ui, state: &mut OculanteState) {
 
             ui.vertical_centered_justified(|ui| {
                 if ui
-                    .button("Apply all edits")
-                    .on_hover_text("Apply all edits to the image and reset edit controls")
+                    .button("套用所有編輯")
+                    .on_hover_text("把所有編輯套進圖裡並清空編輯清單（還沒存檔）")
                     .clicked()
                     && let Some(img) = &mut state.current_image {
                         *img = state.edit_state.result_pixel_op.clone().into();
@@ -426,7 +443,7 @@ pub fn edit_ui(ui: &mut egui::Ui, state: &mut OculanteState) {
                         image_changed = true;
                     }
 
-                if ui.button("Remove all edits").clicked() {
+                if ui.button("移除所有編輯").clicked() {
                     state.edit_state = Default::default();
                     pixels_changed = true
                 }
@@ -436,8 +453,8 @@ pub fn edit_ui(ui: &mut egui::Ui, state: &mut OculanteState) {
             ui.vertical_centered_justified(|ui| {
                 if state.current_path.is_some()
                     && ui
-                        .button("Reload & Restore")
-                        .on_hover_text("Completely reloads the current image, destroying all edits.")
+                        .button("重新載入原檔")
+                        .on_hover_text("重新讀取檔案，所有編輯都會不見。")
                         .clicked()
                     {
                         state.reload();
@@ -451,7 +468,7 @@ pub fn edit_ui(ui: &mut egui::Ui, state: &mut OculanteState) {
                 if state.current_path.is_none() && state.current_image.is_some() {
                     #[cfg(not(feature = "file_open"))]
                     {
-                        if ui.button("Create output file").on_hover_text("This image does not have any file associated with it. Click to create a default one.").clicked() {
+                        if ui.button("建立輸出檔").on_hover_text("這張圖沒有對應的檔案，按這裡用預設檔名建立一個。").clicked() {
                             let dest = state.volatile_settings.last_open_directory.clone().join("untitled").with_extension(&state.edit_state.export_extension);
                             state.current_path = Some(dest);
                             set_title(ctx, state);
@@ -461,7 +478,7 @@ pub fn edit_ui(ui: &mut egui::Ui, state: &mut OculanteState) {
 
                 #[cfg(feature = "file_open")]
                 if state.current_image.is_some()
-                    && ui.button("Save as...").clicked() {
+                    && ui.button("另存新檔…").clicked() {
                         let start_directory = state.volatile_settings.last_open_directory.clone();
 
                         let image_to_save = state.edit_state.result_pixel_op.clone();
@@ -495,7 +512,7 @@ pub fn edit_ui(ui: &mut egui::Ui, state: &mut OculanteState) {
                                                 }
                                             }
                                             Err(e) => {
-                                                _ = err_sender.send(crate::appstate::Message::err(&format!("Error: Could not save: {e}")));
+                                                _ = err_sender.send(crate::appstate::Message::err(&format!("存檔失敗：{e}")));
                                             }
                                         }
                                         crate::utils::request_repaint();
@@ -509,7 +526,7 @@ pub fn edit_ui(ui: &mut egui::Ui, state: &mut OculanteState) {
 
                 #[cfg(not(feature = "file_open"))]
                 if state.current_image.is_some() {
-                    if ui.button("Save as...").clicked() {
+                    if ui.button("另存新檔…").clicked() {
                         crate::ui::open_popup(ui.ctx(), Id::new(window_id::SAVE));
                     }
 
@@ -534,32 +551,32 @@ pub fn edit_ui(ui: &mut egui::Ui, state: &mut OculanteState) {
                 }
 
                 if let Some(p) = &state.current_path {
-                    let text = if p.exists() { "Overwrite" } else { "Save"};
+                    let text = if p.exists() { "存檔（覆蓋原檔）" } else { "存檔"};
 
                     let modal = Modal::new(window_id::OVERWRITE, ui.ctx());
                     modal.show(overwrite_question(state.animated), |_|{
-                        _ = save_with_encoding(&state.edit_state.result_pixel_op, p, Some(p), &state.volatile_settings.encoding_options).map(|_| state.send_message_info("Saved")).map_err(|e| state.send_message_err(&format!("Error: {e}")));
+                        _ = save_with_encoding(&state.edit_state.result_pixel_op, p, Some(p), &state.volatile_settings.encoding_options).map(|_| state.send_message_info("已存檔")).map_err(|e| state.send_message_err(&format!("存檔失敗：{e}")));
                     });
 
                     // Any other format became a PNG under the old name: a GIF, a TIFF, a camera RAW file (#821)
                     let writable = FileEncoder::for_path(p, &state.volatile_settings.encoding_options).is_some();
                     let format = p.extension().map(|e| e.to_string_lossy().to_uppercase()).unwrap_or_default();
                     if ui.add_enabled(writable, Button::new(text))
-                        .on_hover_text("Saves the image. This will create a new file or overwrite an existing one.")
-                        .on_disabled_hover_text(format!("Oculante can't write {format} files, this one would become a PNG. Use Save as instead."))
+                        .on_hover_text("存檔：沒有檔案就新建，有的話覆蓋。拍攝日期等 EXIF 和修改時間會保留。")
+                        .on_disabled_hover_text(format!("沒辦法寫入 {format} 檔（會變成 PNG），請用「另存新檔」。"))
                         .clicked() {
                         if p.exists() {
                             modal.open();
                         } else {
-                            _ = save_with_encoding(&state.edit_state.result_pixel_op, p, Some(p), &state.volatile_settings.encoding_options).map(|_| state.send_message_info("Saved")).map_err(|e| state.send_message_err(&format!("Error: {e}")));
+                            _ = save_with_encoding(&state.edit_state.result_pixel_op, p, Some(p), &state.volatile_settings.encoding_options).map(|_| state.send_message_info("已存檔")).map_err(|e| state.send_message_err(&format!("存檔失敗：{e}")));
                         }
                     }
 
-                    if ui.button("Save edits").on_hover_text("Saves an .oculante metafile in the same directory as the image. This file will contain all edits and will be restored automatically if you open the image again. This leaves the original image unmodified and allows you to continue editing later.").clicked()
+                    if ui.button("儲存編輯步驟").on_hover_text("在圖片旁邊存一個 .oculante 檔記下所有編輯，下次開這張圖會自動套用。原圖不會被改。").clicked()
                         && let Ok(f) = std::fs::File::create(p.with_extension("oculante")) {
                             _ = serde_json::to_writer_pretty(&f, &state.edit_state);
                         }
-                    if ui.button("Save directory edits").on_hover_text("Saves an .oculante metafile in the same directory as all applicable images. This file will contain all edits and will be restored automatically if you open the image(s) again. This leaves the original image(s) unmodified and allows you to continue editing later.").clicked()
+                    if ui.button("儲存資料夾編輯步驟").on_hover_text("在資料夾裡存一個 .oculante 檔，這個資料夾的圖開啟時都會自動套用這些編輯。原圖不會被改。").clicked()
                         && let Some(parent) = p.parent()
                             && let Ok(f) = std::fs::File::create(parent.join(".oculante")) {
                                 _ = serde_json::to_writer_pretty(&f, &state.edit_state);
@@ -567,6 +584,7 @@ pub fn edit_ui(ui: &mut egui::Ui, state: &mut OculanteState) {
                 }
             });
         });
+            } // 進階
 
         #[cfg(debug_assertions)]
         {
@@ -903,7 +921,7 @@ fn modifier_stack_ui(
                         let ur = ui.add(
                             egui::Button::new(RichText::new("").size(caret_size)).frame(false),
                         );
-                        if ur.on_hover_text("Move up").clicked() {
+                        if ur.on_hover_text("往上移").clicked() {
                             swap = Some((shown[n - 1], i));
                             *image_changed = true;
                         }
@@ -913,7 +931,7 @@ fn modifier_stack_ui(
                         let dr = ui.add(
                             egui::Button::new(RichText::new("").size(caret_size)).frame(false),
                         );
-                        if dr.on_hover_text("Move down").clicked() {
+                        if dr.on_hover_text("往下移").clicked() {
                             swap = Some((i, shown[n + 1]));
                             *image_changed = true;
                         }
@@ -923,7 +941,7 @@ fn modifier_stack_ui(
                     if egui::Button::new(RichText::new(icon).size(caret_size))
                         .frame(false)
                         .ui(ui)
-                        .on_hover_text("Bypass")
+                        .on_hover_text("暫時關閉／打開")
                         .clicked()
                     {
                         operation.active = !operation.active;
@@ -933,7 +951,7 @@ fn modifier_stack_ui(
                     if egui::Button::new(RichText::new("").size(caret_size * 1.5))
                         .frame(false)
                         .ui(ui)
-                        .on_hover_text("Remove operator")
+                        .on_hover_text("移除")
                         .clicked()
                     {
                         // If the deleted op was a resize, we have to clear the stored aspect ratio
@@ -997,27 +1015,27 @@ fn jpg_lossless_ui(state: &mut OculanteState, ui: &mut Ui) {
             return;
         }
 
-        ui.styled_collapsing("Lossless JPEG edits", |ui| {
+        ui.styled_collapsing("JPEG 無損編輯", |ui| {
             ui.label(format!(
-                "{WARNING_CIRCLE} These operations will immediately write changes to disk."
+                "{WARNING_CIRCLE} 這些按鈕會直接改寫檔案（修改時間會保留）。"
             ));
             let mut reload = false;
 
             ui.columns(3, |col| {
-                if col[0].button("➡ Rotate 90°").clicked()
+                if col[0].button("向右轉 90°").clicked()
                     && lossless_tx(p, turbojpeg::Transform::op(turbojpeg::TransformOp::Rot90)).is_ok()
                 {
                     reload = true;
                 }
 
                 //◑
-                if col[1].button("⬅ Rotate -90°").clicked()
+                if col[1].button("向左轉 90°").clicked()
                     && lossless_tx(p, turbojpeg::Transform::op(turbojpeg::TransformOp::Rot270)).is_ok()
                 {
                     reload = true;
                 }
 
-                if col[2].button("⬇ Rotate 180°").clicked()
+                if col[2].button("轉 180°").clicked()
                     && lossless_tx(p, turbojpeg::Transform::op(turbojpeg::TransformOp::Rot180)).is_ok()
                 {
                     reload = true;
@@ -1025,13 +1043,13 @@ fn jpg_lossless_ui(state: &mut OculanteState, ui: &mut Ui) {
             });
 
             ui.columns(2, |col| {
-                if col[0].button("Flip H").clicked()
+                if col[0].button("左右翻轉").clicked()
                     && lossless_tx(p, turbojpeg::Transform::op(turbojpeg::TransformOp::Hflip)).is_ok()
                 {
                     reload = true;
                 }
 
-                if col[1].button("Flip V").clicked()
+                if col[1].button("上下翻轉").clicked()
                     && lossless_tx(p, turbojpeg::Transform::op(turbojpeg::TransformOp::Vflip)).is_ok()
                 {
                     reload = true;
@@ -1065,9 +1083,9 @@ fn jpg_lossless_ui(state: &mut OculanteState, ui: &mut Ui) {
                 ui.add_enabled_ui(crop != ImageOperation::Crop([0, 0, 0, 0]), |ui| {
 
                     if ui
-                        .button("Crop Losslessly")
-                        .on_hover_text("Crop according to values defined in the operator stack above")
-                        .on_disabled_hover_text("Please modify crop values above before cropping. You would be cropping nothing right now.")
+                        .button("無損裁切")
+                        .on_hover_text("照上面清單裡的裁切範圍裁")
+                        .on_disabled_hover_text("先設定裁切範圍（簡單編輯可以拉框）。")
                         .clicked()
                         && let ImageOperation::Crop(amt) = crop {
                                 debug!("CROP {:?}", amt);

@@ -38,7 +38,7 @@ pub fn browse_modal<F: FnMut(&PathBuf)>(
     // Escape closes a list that is open in the dialog, not the dialog
     let popup_was_open = egui::Popup::is_any_open(ctx);
 
-    egui::Window::new(if save { "Save" } else { "Open" })
+    egui::Window::new(if save { "另存新檔" } else { "開啟圖片" })
         .collapsible(false)
         .open(&mut open)
         .resizable(true)
@@ -306,7 +306,7 @@ pub fn browse<F: FnMut(&PathBuf)>(
             let ancestor_stem = ancestor
                 .file_name()
                 .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or("Computer".to_string());
+                .unwrap_or("本機".to_string());
             let ancestor_len = ancestor_stem.len() as f32 * 11.5
                 + ui.spacing().button_padding.x * 2.
                 + ui.spacing().item_spacing.x * 2.;
@@ -355,7 +355,7 @@ pub fn browse<F: FnMut(&PathBuf)>(
                 let label = c
                     .file_name()
                     .map(|f| f.to_string_lossy().to_string())
-                    .unwrap_or("Computer".into());
+                    .unwrap_or("本機".into());
                 if ui
                     .styled_selectable_label(current_dir == c, format!("{label}  {CARET_RIGHT}"))
                     .clicked()
@@ -368,9 +368,9 @@ pub fn browse<F: FnMut(&PathBuf)>(
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.add_space(item_spacing);
             let (view_icon, view_hint) = if settings.browser_list {
-                (GRID, "Show thumbnails")
+                (GRID, "顯示縮圖")
             } else {
-                (LIST, "Show a list")
+                (LIST, "顯示清單")
             };
             if ui
                 .add(nav_button(ui, view_icon))
@@ -462,7 +462,7 @@ pub fn browse<F: FnMut(&PathBuf)>(
                                 settings.folder_bookmarks.remove(folder);
                             }
                         }
-                        res.on_hover_text("Right click or 'd' to delete!");
+                        res.on_hover_text("按右鍵或 d 鍵刪除");
                     }
 
                     ui.vertical_centered_justified(|ui| {
@@ -543,7 +543,7 @@ pub fn browse<F: FnMut(&PathBuf)>(
                                                 .min(num_entries);
                                         ui.horizontal_wrapped(|ui| {
                                             if entries.is_empty() {
-                                                let r = ui.label("Empty directory");
+                                                let r = ui.label("資料夾是空的");
                                                 let r = r.interact(Sense::click());
                                                 if r.clicked()
                                                     && let Some(parent) = path.parent()
@@ -585,7 +585,7 @@ pub fn browse<F: FnMut(&PathBuf)>(
                                     .to_string();
                             }
 
-                            ui.label("Filename");
+                            ui.label("檔名");
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().button_padding = Vec2::new(2., 5.);
                                 let textinput = ui.add(
@@ -725,10 +725,10 @@ fn sort_menu(ui: &mut Ui, sort: &mut FileSort) {
             }
         }
         ui.separator();
-        if ui.selectable_label(!sort.descending, "Ascending").clicked() {
+        if ui.selectable_label(!sort.descending, "由小到大").clicked() {
             sort.descending = false;
         }
-        if ui.selectable_label(sort.descending, "Descending").clicked() {
+        if ui.selectable_label(sort.descending, "由大到小").clicked() {
             sort.descending = true;
         }
     });
@@ -771,9 +771,9 @@ fn list(
     let picture = vec2(row_height * 4. / 3., row_height) - vec2(4., 4.);
     // the date that is sorted by, the time of the last change otherwise
     let (date_title, date_by) = if sort.by == SortBy::Created {
-        ("Created", SortBy::Created)
+        ("建立日期", SortBy::Created)
     } else {
-        ("Modified", SortBy::Modified)
+        ("修改日期", SortBy::Modified)
     };
     let mut clicked = None;
     let header_height = 24.;
@@ -801,9 +801,9 @@ fn list(
         .column(Column::exact(130.))
         .header(header_height, |mut header| {
             header.col(|_| {});
-            header.col(|ui| sort_header(ui, "Name", SortBy::Name, sort));
-            header.col(|ui| sort_header(ui, "Type", SortBy::Type, sort));
-            header.col(|ui| sort_header(ui, "Size", SortBy::Size, sort));
+            header.col(|ui| sort_header(ui, "名稱", SortBy::Name, sort));
+            header.col(|ui| sort_header(ui, "類型", SortBy::Type, sort));
+            header.col(|ui| sort_header(ui, "大小", SortBy::Size, sort));
             header.col(|ui| sort_header(ui, date_title, date_by, sort));
         })
         .body(|body| {
@@ -815,7 +815,7 @@ fn list(
                     label(
                         ui,
                         if entry.is_dir {
-                            "Folder".into()
+                            "資料夾".into()
                         } else {
                             entry.extension().to_uppercase()
                         },

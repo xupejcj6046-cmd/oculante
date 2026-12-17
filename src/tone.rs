@@ -329,7 +329,7 @@ pub fn levels_ui(ui: &mut Ui, levels: &mut [Levels; 4], item_id: u64) -> Respons
         response.mark_changed();
     }
     ui.horizontal(|ui| {
-        ui.label("Input");
+        ui.label("輸入");
         let white = level.white;
         if byte_field(ui, &mut level.black, 0..=white.saturating_sub(2)) {
             response.mark_changed();
@@ -342,7 +342,7 @@ pub fn levels_ui(ui: &mut Ui, levels: &mut [Levels; 4], item_id: u64) -> Respons
                     .speed(0.01)
                     .fixed_decimals(2),
             )
-            .on_hover_text("Midtones, more than 1 brightens them")
+            .on_hover_text("中間調，大於 1 變亮")
             .changed()
         {
             level.gamma = (gamma * 100.).round() as u16;
@@ -374,14 +374,14 @@ pub fn levels_ui(ui: &mut Ui, levels: &mut [Levels; 4], item_id: u64) -> Respons
         response.mark_changed();
     }
     ui.horizontal(|ui| {
-        ui.label("Output");
+        ui.label("輸出");
         if byte_field(ui, &mut level.out_black, 0..=255) {
             response.mark_changed();
         }
         if byte_field(ui, &mut level.out_white, 0..=255) {
             response.mark_changed();
         }
-        if *level != Levels::default() && ui.button("Reset").clicked() {
+        if *level != Levels::default() && ui.button("還原").clicked() {
             *level = Levels::default();
             response.mark_changed();
         }
@@ -541,11 +541,11 @@ pub fn curves_ui(ui: &mut Ui, curves: &mut [Vec<(u8, u8)>; 4], item_id: u64) -> 
             } else {
                 points[i + 1].0.saturating_sub(1)
             };
-            ui.label("Input");
+            ui.label("輸入");
             if byte_field(ui, &mut points[i].0, low..=high.max(low)) {
                 response.mark_changed();
             }
-            ui.label("Output");
+            ui.label("輸出");
             if byte_field(ui, &mut points[i].1, 0..=255) {
                 response.mark_changed();
             }
@@ -554,7 +554,7 @@ pub fn curves_ui(ui: &mut Ui, curves: &mut [Vec<(u8, u8)>; 4], item_id: u64) -> 
                 "Drag a point to move it, off the graph or with a right click to remove it",
             );
         }
-        if *points != straight_curve() && ui.button("Reset").clicked() {
+        if *points != straight_curve() && ui.button("還原").clicked() {
             *points = straight_curve();
             ui.ctx().data_mut(|d| d.remove::<usize>(selected_id));
             response.mark_changed();

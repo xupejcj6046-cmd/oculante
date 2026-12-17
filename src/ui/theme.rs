@@ -175,6 +175,18 @@ pub fn load_system_fonts(mut fonts: FontDefinitions) -> FontDefinitions {
     // System fonts should be prioritised if they are high quality.
     let regions = [
         (
+            // 介面是繁體中文，Windows 用微軟正黑體
+            "traditional_chinese_tw",
+            vec![
+                "Microsoft JhengHei UI",
+                "Microsoft JhengHei",
+                "PingFang TC",
+                "Noto Sans CJK TC",
+                "Noto Sans TC",
+                "Source Han Sans TW",
+            ],
+        ),
+        (
             "simplified_chinese",
             vec![
                 "PingFang SC", // macOS system font

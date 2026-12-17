@@ -71,6 +71,9 @@ pub struct EditState {
     #[serde(skip)]
     /// Behind Levels and Curves, for the image of this `image_version`
     pub histogram: Option<(u64, Arc<crate::tone::Histogram>)>,
+    /// 簡單編輯面板的狀態：拉框裁切等，不存檔
+    #[serde(skip)]
+    pub(crate) simple: crate::ui::SimpleEdit,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -108,10 +111,10 @@ impl LegacyEditState {
 pub fn saved_edits(image_path: &Path) -> Option<Result<(EditState, &'static str), String>> {
     let own = image_path.with_extension("oculante");
     if own.is_file() {
-        let loaded = "Edits have been loaded for this image.";
+        let loaded = "已載入這張圖存過的編輯。";
         let text = match std::fs::read_to_string(&own) {
             Ok(text) => text,
-            Err(e) => return Some(Err(format!("Edits could not be loaded: {e}"))),
+            Err(e) => return Some(Err(format!("沒能載入存過的編輯：{e}"))),
         };
         if let Ok(edit_state) = serde_json::from_str::<EditState>(&text) {
             return Some(Ok((edit_state, loaded)));
@@ -124,14 +127,14 @@ pub fn saved_edits(image_path: &Path) -> Option<Result<(EditState, &'static str)
             }
             return Some(Ok((edit_state, loaded)));
         }
-        return Some(Err("Edits could not be loaded.".into()));
+        return Some(Err("沒能載入存過的編輯。".into()));
     }
     let folder = image_path.parent()?.join(".oculante");
     let edit_state =
         serde_json::from_str::<EditState>(&std::fs::read_to_string(folder).ok()?).ok()?;
     Some(Ok((
         edit_state,
-        "Directory edits have been loaded for this image.",
+        "已載入整個資料夾存過的編輯。",
     )))
 }
 
@@ -195,6 +198,7 @@ impl Default for EditState {
             skip_processing: false,
             export_extension: "png".into(),
             histogram: None,
+            simple: Default::default(),
         }
     }
 }
@@ -350,39 +354,39 @@ impl MeasureShape {
 impl fmt::Display for ImageOperation {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match *self {
-            Self::ColorConverter(_) => write!(f, "Color Type"),
-            Self::Brightness(_) => write!(f, "Brightness"),
-            Self::Slice(..) => write!(f, "Slice"),
-            Self::Noise { .. } => write!(f, "Noise"),
-            Self::Desaturate(_) => write!(f, "Desaturate"),
-            Self::Posterize(_) => write!(f, "Posterize"),
-            Self::Contrast(_) => write!(f, "Contrast"),
-            Self::Exposure(_) => write!(f, "Exposure"),
-            Self::Levels(_) => write!(f, "Levels"),
-            Self::Curves(_) => write!(f, "Curves"),
-            Self::Equalize(_) => write!(f, "Equalize"),
-            Self::Mult(_) => write!(f, "Mult color"),
-            Self::Add(_) => write!(f, "Add color"),
-            Self::Fill(_) => write!(f, "Fill color"),
-            Self::Blur(_) => write!(f, "Blur"),
-            Self::Crop(_) => write!(f, "Crop"),
-            Self::CropPerspective { .. } => write!(f, "Perspective crop"),
-            Self::Measure { .. } => write!(f, "Measure"),
-            Self::Flip(_) => write!(f, "Flip"),
-            Self::Rotate(_) => write!(f, "Rotate"),
-            Self::Invert => write!(f, "Invert"),
-            Self::ChannelSwap(_) => write!(f, "Channel Copy"),
-            Self::HSV(_) => write!(f, "HSV"),
-            Self::ChromaticAberration(_) => write!(f, "Color Fringe"),
-            Self::Resize { .. } => write!(f, "Resize"),
-            Self::GradientMap { .. } => write!(f, "Gradient Map"),
-            Self::Expression(_) => write!(f, "Expression"),
-            Self::MMult => write!(f, "Multiply with alpha"),
-            Self::ScaleImageMinMax => write!(f, "Scale image min max"),
-            Self::MDiv => write!(f, "Divide by alpha"),
-            Self::LUT(_) => write!(f, "Apply Color LUT"),
-            Self::Filter3x3(_) => write!(f, "3x3 Filter"),
-            Self::Annotate(_) => write!(f, "Annotate"),
+            Self::ColorConverter(_) => write!(f, "色彩類型"),
+            Self::Brightness(_) => write!(f, "亮度"),
+            Self::Slice(..) => write!(f, "亮度切片"),
+            Self::Noise { .. } => write!(f, "雜訊"),
+            Self::Desaturate(_) => write!(f, "降低飽和度"),
+            Self::Posterize(_) => write!(f, "色調分離"),
+            Self::Contrast(_) => write!(f, "對比"),
+            Self::Exposure(_) => write!(f, "曝光"),
+            Self::Levels(_) => write!(f, "色階"),
+            Self::Curves(_) => write!(f, "曲線"),
+            Self::Equalize(_) => write!(f, "等化"),
+            Self::Mult(_) => write!(f, "乘上顏色"),
+            Self::Add(_) => write!(f, "加上顏色"),
+            Self::Fill(_) => write!(f, "填滿顏色"),
+            Self::Blur(_) => write!(f, "模糊"),
+            Self::Crop(_) => write!(f, "裁切"),
+            Self::CropPerspective { .. } => write!(f, "透視裁切"),
+            Self::Measure { .. } => write!(f, "測量"),
+            Self::Flip(_) => write!(f, "翻轉"),
+            Self::Rotate(_) => write!(f, "旋轉"),
+            Self::Invert => write!(f, "負片"),
+            Self::ChannelSwap(_) => write!(f, "複製色版"),
+            Self::HSV(_) => write!(f, "色相／飽和度／亮度"),
+            Self::ChromaticAberration(_) => write!(f, "色散"),
+            Self::Resize { .. } => write!(f, "調整大小"),
+            Self::GradientMap { .. } => write!(f, "漸層對應"),
+            Self::Expression(_) => write!(f, "運算式"),
+            Self::MMult => write!(f, "乘上透明度"),
+            Self::ScaleImageMinMax => write!(f, "拉開最暗到最亮"),
+            Self::MDiv => write!(f, "除以透明度"),
+            Self::LUT(_) => write!(f, "套用 LUT 色表"),
+            Self::Filter3x3(_) => write!(f, "3×3 濾鏡"),
+            Self::Annotate(_) => write!(f, "標註"),
             // _ => write!(f, "Not implemented Display"),
         }
     }
@@ -459,15 +463,15 @@ impl ImageOperation {
             Self::Brightness(val) => ui.styled_slider(val, -255..=255),
             Self::Slice(position, range, hard) => {
                 let mut x = ui.allocate_response(vec2(0.0, 0.0), Sense::click_and_drag());
-                ui.label("Position");
+                ui.label("位置");
                 if ui.styled_slider(position, 0..=255).changed() {
                     x.mark_changed();
                 }
-                ui.label("Range");
+                ui.label("範圍");
                 if ui.styled_slider(range, 0..=255).changed() {
                     x.mark_changed();
                 }
-                if ui.styled_checkbox(hard, "Smooth").changed() {
+                if ui.styled_checkbox(hard, "平滑").changed() {
                     x.mark_changed();
                 }
                 x
@@ -480,20 +484,20 @@ impl ImageOperation {
                 let mut x = ui.allocate_response(vec2(0.0, 0.0), Sense::click_and_drag());
 
                 let presets = [
-                    ("Sharpen", [0, -100, 0, -100, 500, -100, 0, -100, 0]),
-                    ("Blur", [6, 12, 6, 12, 25, 12, 6, 12, 6]),
-                    ("Emboss", [-200, -100, 0, -100, 100, 100, 0, 100, 200]),
+                    ("銳利化", [0, -100, 0, -100, 500, -100, 0, -100, 0]),
+                    ("模糊", [6, 12, 6, 12, 25, 12, 6, 12, 6]),
+                    ("浮雕", [-200, -100, 0, -100, 100, 100, 0, 100, 200]),
                 ];
 
                 ui.vertical(|ui| {
-                    egui::ComboBox::from_label("Presets")
+                    egui::ComboBox::from_label("預設組合")
                         .selected_text(
                             presets
                                 .iter()
                                 .filter(|p| p.1 == *val)
                                 .map(|p| p.0)
                                 .nth(0)
-                                .unwrap_or("Select"),
+                                .unwrap_or("選擇"),
                         )
                         .show_ui(ui, |ui| {
                             for p in presets {
@@ -562,7 +566,7 @@ impl ImageOperation {
 
                         #[cfg(not(feature = "file_open"))]
                         {
-                            if ui.button("Load lut").clicked() {
+                            if ui.button("載入 LUT").clicked() {
                                 crate::ui::open_popup(ui.ctx(), Id::new(window_id::LUT));
                             }
 
@@ -588,9 +592,9 @@ impl ImageOperation {
                                 w.get_persisted::<std::path::PathBuf>(Id::new("lutsrc"))
                             });
                             if ui
-                                .button("Load from disk")
+                                .button("從檔案載入")
                                 .on_hover_ui(|ui| {
-                                    ui.label("Load Hald CLUT");
+                                    ui.label("載入 Hald CLUT");
                                 })
                                 .clicked()
                             {
@@ -611,11 +615,11 @@ impl ImageOperation {
                             }
                         }
 
-                        ui.label("Find more LUTs here:");
+                        ui.label("更多 LUT：");
 
                         if ui
                             .link("Cédric Eberhardt's collection")
-                            .on_hover_text("You can find more interesting LUTs here to use")
+                            .on_hover_text("這裡可以找到更多 LUT 色表")
                             .clicked()
                         {
                             _ = open::that("https://github.com/cedeber/hald-clut");
@@ -676,12 +680,12 @@ impl ImageOperation {
             Self::Blur(val) => ui.styled_slider(val, 0..=254),
             Self::Noise { amt, mono, seed } => {
                 let mut r = ui.styled_slider(amt, 0..=100);
-                if ui.styled_checkbox(mono, "Grey").changed() {
+                if ui.styled_checkbox(mono, "灰階").changed() {
                     r.mark_changed();
                 }
                 if ui
-                    .button("New noise")
-                    .on_hover_text("Rolls a new random seed, the same seed gives the same noise")
+                    .button("換一組雜訊")
+                    .on_hover_text("換一組隨機雜訊")
                     .clicked()
                 {
                     *seed = rand::rng().random();
@@ -831,7 +835,7 @@ impl ImageOperation {
                         });
                     }
 
-                    if ui.button("Add point").clicked() {
+                    if ui.button("加一個點").clicked() {
                         pts.push(GradientStop::new(128, [0, 0, 0]));
                         response.mark_changed();
                     }
@@ -982,7 +986,7 @@ impl ImageOperation {
 
                     if ui
                         .button(format!("{CHECK} Apply"))
-                        .on_hover_text("Apply the crop. You don't lose image data by this.")
+                        .on_hover_text("套用裁切，原圖資料不會因此遺失。")
                         .clicked()
                     {
                         ui.ctx().data_mut(|w| w.insert_temp(id, true));
@@ -1307,7 +1311,7 @@ impl ImageOperation {
                     let w = dimensions.0 / g;
                     let h = dimensions.1 / g;
 
-                    ui.label(format!("Aspect ratio: {}:{} ({:.5})", w, h, aspect_ratio));
+                    ui.label(format!("長寬比：{}:{}（{:.5}）", w, h, aspect_ratio));
 
                     ui.horizontal(|ui| {
                         let x_response = ui.add(
@@ -1391,7 +1395,7 @@ impl ImageOperation {
                 });
                 r
             }
-            _ => ui.label("Filter has no options."),
+            _ => ui.label("這個濾鏡沒有選項。"),
         }
     }
 
@@ -2416,6 +2420,8 @@ pub fn cropped_range(crop: &[u32; 4], img_dim: &(u32, u32)) -> [u32; 4] {
 #[cfg(feature = "turbo")]
 pub fn lossless_tx(p: &std::path::Path, transform: turbojpeg::Transform) -> anyhow::Result<()> {
     let jpeg_data = std::fs::read(p)?;
+    // 修改時間沿用原本的
+    let modified = crate::ui::simple_edit::modified_time(p);
 
     let mut decompressor = turbojpeg::Decompressor::new()?;
 
@@ -2435,8 +2441,16 @@ pub fn lossless_tx(p: &std::path::Path, transform: turbojpeg::Transform) -> anyh
 
     // make sure crop is aligned to mcu bounds
     if let Some(c) = transform.crop.as_mut() {
+        let (old_x, old_y) = (c.x, c.y);
         c.x = (c.x as f32 / mcu_w as f32) as usize * mcu_w;
         c.y = (c.y as f32 / mcu_h as f32) as usize * mcu_h;
+        // 左上角往左上退了，寬高補回來，右下角才不會跟著跑掉
+        if let Some(w) = c.width.as_mut() {
+            *w = (*w + old_x - c.x).min(header.width - c.x);
+        }
+        if let Some(h) = c.height.as_mut() {
+            *h = (*h + old_y - c.y).min(header.height - c.y);
+        }
         // the start point may have shifted, make sure we don't go over bounds
         // if let Some(crop_w) = c.width.as_mut() {
         //     *crop_w = *crop_w;
@@ -2452,6 +2466,113 @@ pub fn lossless_tx(p: &std::path::Path, transform: turbojpeg::Transform) -> anyh
 
     // write the changed JPEG back to disk
     std::fs::write(p, &transformed_data)?;
+    crate::ui::simple_edit::restore_modified_time(p, modified);
+    Ok(())
+}
+
+/// 一次無損轉換 JPEG 的資料，不寫檔
+#[cfg(feature = "turbo")]
+fn lossless_bytes(
+    jpeg_data: &[u8],
+    op: turbojpeg::TransformOp,
+    crop: Option<[u32; 4]>,
+) -> anyhow::Result<Vec<u8>> {
+    let mut decompressor = turbojpeg::Decompressor::new()?;
+    let header = decompressor.read_header(jpeg_data)?;
+    let mut transform = turbojpeg::Transform::op(op);
+    // 右邊和下面不完整的格子沒辦法搬到左上，丟掉，最多幾個像素
+    transform.trim = true;
+    if let Some(margins) = crop {
+        let [x, y, w, h] = cropped_range(&margins, &(header.width as u32, header.height as u32));
+        let (mcu_w, mcu_h) = (header.subsamp.mcu_width(), header.subsamp.mcu_height());
+        // 左上角要對齊格子：往左上退，寬高補回退掉的，右下角就不會跑掉
+        let (x, y, w, h) = (x as usize, y as usize, w as usize, h as usize);
+        let ax = x / mcu_w * mcu_w;
+        let ay = y / mcu_h * mcu_h;
+        let w = (w + x - ax).min(header.width - ax).max(1);
+        let h = (h + y - ay).min(header.height - ay).max(1);
+        transform.crop = Some(turbojpeg::TransformCrop {
+            x: ax,
+            y: ay,
+            width: Some(w),
+            height: Some(h),
+        });
+    }
+    Ok(turbojpeg::transform(&transform, jpeg_data)?.to_vec())
+}
+
+/// JPEG 照片 EXIF 裡的方向，1 是正的
+#[cfg(feature = "turbo")]
+fn jpeg_orientation(jpeg_data: &[u8]) -> u32 {
+    exif::Reader::new()
+        .read_from_container(&mut std::io::Cursor::new(jpeg_data))
+        .ok()
+        .and_then(|exif| {
+            exif.get_field(exif::Tag::Orientation, exif::In::PRIMARY)?
+                .value
+                .get_uint(0)
+        })
+        .unwrap_or(1)
+}
+
+/// 讓 EXIF 方向那樣擺的無損轉換
+#[cfg(feature = "turbo")]
+fn orientation_op(orientation: u32) -> Option<turbojpeg::TransformOp> {
+    use turbojpeg::TransformOp as Op;
+    match orientation {
+        2 => Some(Op::Hflip),
+        3 => Some(Op::Rot180),
+        4 => Some(Op::Vflip),
+        5 => Some(Op::Transpose),
+        6 => Some(Op::Rot90),
+        7 => Some(Op::Transverse),
+        8 => Some(Op::Rot270),
+        _ => Option::None,
+    }
+}
+
+/// 簡單編輯的轉向、翻轉、裁切，不重新壓縮存成 JPEG。
+/// 照片裡 EXIF 寫著要轉的，先照它轉正，再把方向拿掉，跟畫面上看到的一樣。
+/// 其他 EXIF（拍攝日期等）保留。修改時間由呼叫的人放回去。
+#[cfg(feature = "turbo")]
+pub fn lossless_jpeg_save(
+    source: &Path,
+    dest: &Path,
+    plan: &crate::ui::simple_edit::LosslessPlan,
+) -> anyhow::Result<()> {
+    use turbojpeg::TransformOp;
+    let original = std::fs::read(source)?;
+    let orientation = jpeg_orientation(&original);
+    let mut data = original.clone();
+    if let Some(op) = orientation_op(orientation) {
+        data = lossless_bytes(&data, op, None)?;
+    }
+    let turn = match plan.rotation.rem_euclid(360) {
+        90 => Some(TransformOp::Rot90),
+        180 => Some(TransformOp::Rot180),
+        270 => Some(TransformOp::Rot270),
+        _ => None,
+    };
+    if let Some(op) = turn {
+        data = lossless_bytes(&data, op, None)?;
+    }
+    if plan.flip {
+        data = lossless_bytes(&data, TransformOp::Hflip, None)?;
+    }
+    if let Some(crop) = plan.crop {
+        data = lossless_bytes(&data, TransformOp::None, Some(crop))?;
+    }
+    if orientation_op(orientation).is_some() {
+        // 原本的 EXIF 還寫著要轉，換成沒有方向的那份
+        let exif = crate::utils::raw_exif(source);
+        let mut jpeg = img_parts::jpeg::Jpeg::from_bytes(data.into())?;
+        use img_parts::ImageEXIF;
+        jpeg.set_exif(exif.filter(|e| e.len() <= 65527));
+        let mut out = Vec::new();
+        jpeg.encoder().write_to(&mut out)?;
+        data = out;
+    }
+    std::fs::write(dest, &data)?;
     Ok(())
 }
 

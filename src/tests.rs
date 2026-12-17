@@ -345,10 +345,10 @@ fn ci_saved_edits_are_found() {
     let found = |sub: &str| saved_edits(&dir.join(sub).join("a.png"));
     let (own, message) = found("own").unwrap().unwrap();
     assert_eq!(own.pixel_op_stack.len(), 1);
-    assert!(message.contains("this image"));
+    assert!(message.contains("這張圖"));
     let (folder, message) = found("folder").unwrap().unwrap();
     assert_eq!(folder.pixel_op_stack.len(), 1);
-    assert!(message.contains("Directory"));
+    assert!(message.contains("整個資料夾"));
     let (upgraded, _) = found("legacy").unwrap().unwrap();
     assert_eq!(upgraded.pixel_op_stack.len(), 1);
     // and saved in the current format

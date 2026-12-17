@@ -64,6 +64,10 @@ pub struct OculanteApp {
     last_system_theme: Option<egui::Theme>,
     /// When the current file was last checked for changes on disk
     last_file_check: Instant,
+    /// 視窗要檢查一次有沒有完整在螢幕（扣掉工作列）裡：開程式時、螢幕或解析度變了時
+    fit_window: bool,
+    /// 上次看到的螢幕大小，變了就再檢查
+    last_monitor_size: Option<egui::Vec2>,
     /// Fonts of the system for scripts the built-in fonts do not cover
     system_fonts: SystemFonts,
     /// The version of the image and its edits the numbers of the info panel were
@@ -191,6 +195,8 @@ impl OculanteApp {
             wheel_pinch: WheelPinch::default(),
             last_system_theme: None,
             last_file_check: Instant::now(),
+            fit_window: true,
+            last_monitor_size: None,
             system_fonts: SystemFonts::Loaded,
             info_requested: None,
             info_running: None,
@@ -456,6 +462,8 @@ impl OculanteApp {
 
         // Fonts of the system for other scripts are loaded once they are needed
         want_system_fonts_for_locale();
+        // 介面是中文，一開始就要中文字型
+        want_system_fonts_for_ime();
         self.system_fonts = SystemFonts::NotLoaded(Box::new(fonts.clone()));
 
         apply_theme(&mut self.state, ctx);
@@ -596,6 +604,9 @@ impl OculanteApp {
             if !self.state.persistent_settings.keep_edits {
                 self.state.edit_state = Default::default();
             }
+            // 拉到一半的裁切框屬於上一張圖
+            self.state.edit_state.simple = Default::default();
+            self.state.edit_state.block_panning = false;
             // Edits saved for this image or its folder take over
             if let Some(path) = &self.state.current_path
                 && let Some(saved) = crate::image_editing::saved_edits(path)
@@ -687,7 +698,7 @@ impl OculanteApp {
                     self.state.toasts.error(m);
                 }
                 Message::Saved(_) => {
-                    self.state.toasts.info("Saved");
+                    self.state.toasts.info("已存檔");
                 }
             }
         }
@@ -698,6 +709,7 @@ impl eframe::App for OculanteApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx_owned = ui.ctx().clone();
         let ctx = &ctx_owned;
+        self.keep_window_on_screen(ctx);
 
         // Initialize on first frame
         if self.first_frame {
@@ -1108,6 +1120,10 @@ impl eframe::App for OculanteApp {
             && state.current_image.is_some()
         {
             edit_ui(ui, state);
+        } else if state.edit_state.simple.cropping {
+            // 面板關了，拉到一半的裁切框取消，下次打開重算
+            crate::ui::simple_edit::finish_crop(state, false);
+            state.edit_state.simple.changed = true;
         }
 
         // Info panel
@@ -1154,7 +1170,13 @@ impl eframe::App for OculanteApp {
             // window, the image went under them
             let draw_area = canvas_rect;
             let window_size = Vector2::new(draw_area.width(), draw_area.height());
-            let img_size = current_image.size_vec();
+            // 轉向、裁切過的圖，照畫面上的大小放
+            let (w, h) = state.image_geometry.dimensions;
+            let img_size = if w > 0 && h > 0 {
+                Vector2::new(w as f32, h as f32)
+            } else {
+                current_image.size_vec()
+            };
             let scaled_to_fit = window_size.component_div(&img_size).amin();
             state.image_geometry.scale = if state.persistent_settings.auto_scale {
                 scaled_to_fit
@@ -1296,13 +1318,13 @@ impl eframe::App for OculanteApp {
                 && let Some(img) = effective_image(state)
             {
                 clipboard_copy(img);
-                state.send_message_info("Image copied");
+                state.send_message_info("已複製圖片");
             }
             if key_pressed(ctx, state, CopyPath)
                 && let Some(path) = &state.current_path
             {
                 clipboard_copy_path(path);
-                state.send_message_info("Path copied");
+                state.send_message_info("已複製路徑");
             }
             if key_pressed(ctx, state, Paste) {
                 match clipboard_to_image() {
@@ -1313,7 +1335,7 @@ impl eframe::App for OculanteApp {
                             .player
                             .image_sender
                             .send(crate::utils::Frame::new_still(img));
-                        state.send_message_info("Image pasted");
+                        state.send_message_info("已貼上圖片");
                     }
                     Err(e) => state.send_message_err(&e.to_string()),
                 }
@@ -1355,6 +1377,27 @@ impl eframe::App for OculanteApp {
         }
 
         limit_offset(&mut self.state);
+
+        // 關閉圖片後，畫面上的圖也拿掉，留一句怎麼開圖
+        if self.state.current_image.is_none() && self.state.current_path.is_none() {
+            if !self.image_tiles.is_empty()
+                && let (Some(gl), Some(renderer)) = (frame.gl(), &self.renderer)
+            {
+                let tiles = std::mem::take(&mut self.image_tiles);
+                renderer.delete_tiles(gl, tiles);
+            }
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Middle,
+                Id::new("no_image_hint"),
+            ));
+            painter.text(
+                ctx.content_rect().center(),
+                egui::Align2::CENTER_CENTER,
+                "把圖片拖進視窗，或按右上角的資料夾圖示開啟",
+                egui::FontId::proportional(16.),
+                crate::ui::GRAY,
+            );
+        }
 
         // ===== IMAGE RENDERING =====
         // Render image in egui's CentralPanel (behind side panels, below UI)
@@ -1535,6 +1578,74 @@ impl eframe::App for OculanteApp {
     }
 
     fn on_exit(&mut self, gl: Option<&glow::Context>) {
+        self.on_exit_inner(gl);
+    }
+}
+
+impl OculanteApp {
+    /// 視窗要完整在目前螢幕扣掉工作列的範圍裡：開程式時，和換螢幕、改解析度之後。
+    /// 使用者正在拖的時候不動它，放開再檢查。最大化、全螢幕、縮到最小時不管。
+    fn keep_window_on_screen(&mut self, ctx: &egui::Context) {
+        let (outer, inner, monitor, maximized, fullscreen, minimized, any_down) = ctx.input(|i| {
+            let v = i.viewport();
+            (
+                v.outer_rect,
+                v.inner_rect,
+                v.monitor_size,
+                v.maximized,
+                v.fullscreen,
+                v.minimized,
+                i.pointer.any_down(),
+            )
+        });
+        if monitor.is_some() && monitor != self.last_monitor_size {
+            if self.last_monitor_size.is_some() {
+                self.fit_window = true;
+            }
+            self.last_monitor_size = monitor;
+        }
+        if !self.fit_window || any_down {
+            return;
+        }
+        if maximized == Some(true) || fullscreen == Some(true) || minimized == Some(true) {
+            self.fit_window = false;
+            return;
+        }
+        let (Some(outer), Some(inner)) = (outer, inner) else {
+            // 視窗還沒出來，下一格再看
+            ctx.request_repaint();
+            return;
+        };
+        self.fit_window = false;
+        let ppp = ctx.pixels_per_point();
+        let center = outer.center();
+        let Some([l, t, r, b]) =
+            crate::window_config::work_area_at((center.x * ppp) as i32, (center.y * ppp) as i32)
+        else {
+            return;
+        };
+        let area = egui::Rect::from_min_max(
+            egui::pos2(l as f32 / ppp, t as f32 / ppp),
+            egui::pos2(r as f32 / ppp, b as f32 / ppp),
+        );
+        // Windows 的外框含看不見的拉伸邊（約 7 像素），差這一點不算超出
+        if area.expand(8.).contains_rect(outer) {
+            return;
+        }
+        let fitted = crate::window_config::fit_rect(outer, area);
+        if (fitted.min - outer.min).length() < 1. && (fitted.size() - outer.size()).length() < 1. {
+            return;
+        }
+        info!("視窗超出螢幕可用範圍，從 {outer:?} 移到 {fitted:?}");
+        if (fitted.size() - outer.size()).length() >= 1. {
+            // 外框比內容多出來的是標題列和邊框
+            let frame = outer.size() - inner.size();
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(fitted.size() - frame));
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(fitted.min));
+    }
+
+    fn on_exit_inner(&mut self, gl: Option<&glow::Context>) {
         if let (Some(gl), Some(renderer)) = (gl, self.renderer.take()) {
             let tiles = std::mem::take(&mut self.image_tiles);
             renderer.delete_tiles(gl, tiles);

@@ -126,7 +126,8 @@ fn main() -> eframe::Result<()> {
             ws.min_size.map(|s| s.1).unwrap_or(100) as f32,
         ])
         .with_title(ws.title)
-        .with_decorations(ws.decorations);
+        .with_decorations(ws.decorations)
+        .with_maximized(ws.maximized);
 
     if let Some(icon) = icon {
         viewport = viewport.with_icon(Arc::new(icon));

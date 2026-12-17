@@ -6,7 +6,7 @@ use egui::*;
 use quantette::{ImageBuf, PaletteSize, Pipeline, QuantizeMethod};
 
 pub fn palette_ui(ui: &mut Ui, state: &mut OculanteState) {
-    ui.styled_collapsing("Palette", |ui| {
+    ui.styled_collapsing("調色盤", |ui| {
         ui.vertical_centered_justified(|ui| {
             dark_panel(ui, |ui| {
                 ui.allocate_space(vec2(ui.available_width(), 0.));
@@ -55,7 +55,7 @@ pub fn palette_ui(ui: &mut Ui, state: &mut OculanteState) {
                                     if ui.ctx().input(|r| r.pointer.primary_clicked()) {
                                         ui.ctx().copy_text(hex_color(*color));
                                         state.send_message_info(&format!(
-                                            "Copied color: {}",
+                                            "已複製顏色：{}",
                                             hex_color(*color)
                                         ));
                                     }
@@ -71,16 +71,16 @@ pub fn palette_ui(ui: &mut Ui, state: &mut OculanteState) {
                                             color[3] as f32,
                                         ])
                                     ));
-                                    ui.label("Left click to copy Hex, right click to remove.");
+                                    ui.label("左鍵複製色碼，右鍵移除。");
                                 });
                             }
                         });
-                        if ui.button("Clear").clicked() {
+                        if ui.button("清空").clicked() {
                             ui.ctx().memory_mut(|w| {
                                 w.data.remove_temp::<Vec<[u8; 4]>>("picker".into())
                             });
                         }
-                        if ui.button("Sort").clicked() {
+                        if ui.button("排序").clicked() {
                             ui.ctx().memory_mut(|w| {
                                 let cols = w
                                     .data
@@ -89,12 +89,12 @@ pub fn palette_ui(ui: &mut Ui, state: &mut OculanteState) {
                             });
                         }
                         #[cfg(not(feature = "file_open"))]
-                        if ui.button("Save ASE").clicked() {
+                        if ui.button("存成 ASE").clicked() {
                             crate::ui::open_popup(ui.ctx(), Id::new(window_id::SAVE_PALETTE));
                         }
 
                         #[cfg(feature = "file_open")]
-                        if ui.button("Save ASE").clicked() {
+                        if ui.button("存成 ASE").clicked() {
                             let start_directory =
                                 state.volatile_settings.last_open_directory.clone();
                             std::thread::spawn(move || {
@@ -162,10 +162,10 @@ pub fn palette_ui(ui: &mut Ui, state: &mut OculanteState) {
                         }
                     }
                 } else {
-                    ui.label("Right click to sample color");
+                    ui.label("在圖上按右鍵取色");
                 }
                 if let Some(img) = &state.current_image
-                    && ui.button("From image").clicked()
+                    && ui.button("從圖片取色").clicked()
                 {
                     ui.ctx()
                         .memory_mut(|w| w.data.remove_temp::<Vec<[u8; 4]>>("picker".into()));
@@ -205,7 +205,7 @@ pub fn palette_ui(ui: &mut Ui, state: &mut OculanteState) {
                         if !cols.contains(&sampled_color) {
                             cols.push(sampled_color);
                         } else {
-                            state.send_message_info("Color already in palette");
+                            state.send_message_info("調色盤裡已經有這個顏色");
                         }
                     });
                 }

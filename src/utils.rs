@@ -826,9 +826,10 @@ pub const DELETE_TO_TRASH: bool = cfg!(not(any(target_os = "netbsd", target_os =
 /// What the app asks before it deletes the file `name`
 pub fn delete_question(name: &str, to_trash: bool) -> String {
     if to_trash {
-        format!("Move \"{name}\" to the trash?")
+        format!("要把「{name}」移到資源回收筒嗎？
+之後可以從資源回收筒還原。")
     } else {
-        format!("Delete \"{name}\"? This can't be undone.")
+        format!("要刪除「{name}」嗎？刪了就救不回來。")
     }
 }
 
@@ -837,9 +838,9 @@ pub fn delete_question(name: &str, to_trash: bool) -> String {
 /// images are of formats Oculante can't write, it doesn't offer to save over them.
 pub fn overwrite_question(animated: bool) -> &'static str {
     if animated {
-        "Overwrite? Only the frame shown is saved, the other frames of the animation are lost."
+        "要覆蓋原檔嗎？只會存目前這一格，動畫的其他格會不見。"
     } else {
-        "Overwrite?"
+        "要覆蓋原檔嗎？"
     }
 }
 
@@ -856,10 +857,10 @@ pub fn delete_file(state: &mut OculanteState) {
 
         // The image stays when the file is still there
         if let Err(e) = deleted {
-            state.send_message_err(&format!("Could not delete {name}: {e}"));
+            state.send_message_err(&format!("沒能把 {name} 移到資源回收筒：{e}"));
             return;
         }
-        state.send_message_info(&format!("Deleted {name}"));
+        state.send_message_info(&format!("已把 {name} 移到資源回收筒"));
         // remove from cache so we don't suceed to load it agaim
         state.player.cache.remove(&p);
     }
@@ -1158,6 +1159,19 @@ pub fn first_image(state: &mut OculanteState) {
             state.load(&next_img);
         }
     }
+}
+
+/// 關閉目前的圖片，畫面清空。不刪檔案，也不關程式。
+pub fn close_image(state: &mut OculanteState) {
+    state.player.stop();
+    state.current_image = None;
+    state.current_path = None;
+    state.image_metadata = None;
+    state.edit_state = Default::default();
+    state.scrubber = Default::default();
+    state.sequence = None;
+    state.animated = false;
+    state.is_loaded = true;
 }
 
 /// clear the current image
@@ -1716,11 +1730,12 @@ mod tests {
     fn the_delete_question_says_where_the_file_goes() {
         assert_eq!(
             delete_question("a.png", true),
-            "Move \"a.png\" to the trash?"
+            "要把「a.png」移到資源回收筒嗎？
+之後可以從資源回收筒還原。"
         );
         let removed = delete_question("a.png", false);
-        assert!(!removed.contains("trash"), "{removed}");
-        assert!(removed.contains("can't be undone"), "{removed}");
+        assert!(!removed.contains("資源回收筒"), "{removed}");
+        assert!(removed.contains("救不回來"), "{removed}");
         assert_eq!(
             DELETE_TO_TRASH,
             !cfg!(any(target_os = "netbsd", target_os = "freebsd"))
@@ -1732,8 +1747,8 @@ mod tests {
     /// under its old name, a camera RAW file too (#821).
     #[test]
     fn overwrite_says_what_is_lost_and_only_where_it_can_write() {
-        assert_eq!(overwrite_question(false), "Overwrite?");
-        assert!(overwrite_question(true).contains("other frames of the animation are lost"));
+        assert_eq!(overwrite_question(false), "要覆蓋原檔嗎？");
+        assert!(overwrite_question(true).contains("動畫的其他格會不見"));
         let encoders = crate::file_encoder::FileEncoder::all();
         let writes = |name: &str| {
             crate::file_encoder::FileEncoder::for_path(Path::new(name), &encoders).map(|e| e.ext())

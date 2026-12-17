@@ -38,7 +38,7 @@ pub fn settings_ui(ctx: &Context, state: &mut OculanteState) {
     }
 
     let mut settings_enabled = state.settings_enabled;
-    egui::Window::new("Preferences")
+    egui::Window::new("設定")
             .collapsible(false)
             .open(&mut settings_enabled)
             .resizable(true)
@@ -79,22 +79,22 @@ pub fn settings_ui(ctx: &Context, state: &mut OculanteState) {
 
                             ui.vertical(|ui| {
 
-                                let general = ui.heading("General");
+                                let general = ui.heading("一般");
                                 if SettingsState::General == scroll_to {
                                     general.scroll_to_me(Some(Align::TOP));
                                 }
                                 light_panel(ui, |ui| {
 
-                                    configuration_item_ui("VSync", "VSync eliminates tearing and saves CPU usage. Toggling VSync off will make some operations such as panning and zooming snappier. A restart is required to take effect.", |ui| {
+                                    configuration_item_ui("垂直同步（VSync）", "垂直同步可避免畫面撕裂、省 CPU。關掉後拖曳、縮放會更跟手。要重開程式才生效。", |ui| {
                                         ui.styled_checkbox(&mut state.persistent_settings.vsync, "");
                                     }, ui);
 
-                                    configuration_item_ui("Show index slider", "Enables an index slider to quickly scrub through lots of images.", |ui| {
+                                    configuration_item_ui("顯示張數捲軸", "在下方顯示捲軸，可以快速拉到資料夾裡的第幾張。", |ui| {
                                         ui.styled_checkbox(&mut state.persistent_settings.show_scrub_bar, "")
                                         ;
                                     }, ui);
 
-                                    configuration_item_ui("Wrap images at folder boundaries", "Repeats the current directory when you move past the first or last file in the current directory.", |ui| {
+                                    configuration_item_ui("到資料夾頭尾時繞回來", "在最後一張按下一張會回到第一張，第一張按上一張會到最後一張。", |ui| {
                                         if ui
                                         .styled_checkbox(&mut state.persistent_settings.wrap_folder, "")
                                         .changed()
@@ -103,7 +103,7 @@ pub fn settings_ui(ctx: &Context, state: &mut OculanteState) {
                                         }
                                     }, ui);
 
-                                    configuration_item_ui("Number of images to cache", "Keeps up to this many images in memory for faster opening, as many as fit into the memory for the cache.", |ui| {
+                                    configuration_item_ui("預先載入的圖片張數", "最多把這麼多張圖留在記憶體裡，切換比較快（以快取記憶體放得下為限）。", |ui| {
                                         if ui
                                         .add(egui::DragValue::new(&mut state.persistent_settings.max_cache).range(0..=10000))
                                         .changed()
@@ -114,7 +114,7 @@ pub fn settings_ui(ctx: &Context, state: &mut OculanteState) {
                                     }, ui);
 
                                     let cache_mb = (state.player.cache.byte_budget >> 20) as u32;
-                                    configuration_item_ui("Maximum cache memory", &format!("How much memory the cached images may take, {cache_mb} MB now. Automatic is a sixteenth of the memory."), |ui| {
+                                    configuration_item_ui("快取記憶體上限", &format!("預先載入的圖最多能用多少記憶體，目前 {cache_mb} MB。自動是電腦記憶體的 1/16。"), |ui| {
                                         use crate::cache::CacheMemory;
                                         let total = state.player.cache.total_memory.max(1);
                                         let total_mb = ((total >> 20) as u32).max(64);
@@ -130,16 +130,16 @@ pub fn settings_ui(ctx: &Context, state: &mut OculanteState) {
                                             _ => cache_mb.clamp(64, total_mb),
                                         };
                                         let unit = match memory {
-                                            CacheMemory::Auto => "Automatic",
-                                            CacheMemory::Percent(_) => "Percent",
-                                            CacheMemory::Megabytes(_) => "Megabytes",
+                                            CacheMemory::Auto => "自動",
+                                            CacheMemory::Percent(_) => "百分比",
+                                            CacheMemory::Megabytes(_) => "MB",
                                         };
                                         egui::ComboBox::from_id_salt("Cache memory")
                                         .selected_text(unit)
                                         .show_ui(ui, |ui| {
-                                            ui.selectable_value(memory, CacheMemory::Auto, "Automatic");
-                                            ui.selectable_value(memory, CacheMemory::Percent(percent), "Percent");
-                                            ui.selectable_value(memory, CacheMemory::Megabytes(megabytes), "Megabytes");
+                                            ui.selectable_value(memory, CacheMemory::Auto, "自動");
+                                            ui.selectable_value(memory, CacheMemory::Percent(percent), "百分比");
+                                            ui.selectable_value(memory, CacheMemory::Megabytes(megabytes), "MB");
                                         });
                                         match memory {
                                             CacheMemory::Auto => {}
@@ -156,8 +156,8 @@ pub fn settings_ui(ctx: &Context, state: &mut OculanteState) {
                                     }, ui);
 
                                     configuration_item_ui(
-                                        "Number of recent images",
-                                        "Remember this many recently opened images.",
+                                        "最近開啟記幾張",
+                                        "記住最近開過的這麼多張圖。",
                                         |ui| {
                                             if ui.add(
                                                 egui::DragValue::new(&mut state.persistent_settings.max_recents)
@@ -174,40 +174,40 @@ pub fn settings_ui(ctx: &Context, state: &mut OculanteState) {
                                         ui,
                                     );
 
-                                    configuration_item_ui("Do not reset image view", "When a new image is loaded, keep the current zoom and offset.", |ui| {
+                                    configuration_item_ui("換圖時不重設檢視", "開新圖時保留目前的縮放和位置。", |ui| {
                                         ui.styled_checkbox(&mut state.persistent_settings.keep_view, "");
                                     }, ui);
 
-                                    configuration_item_ui("Keep image edits", "When a new image is loaded, keep current edits on the previously edited image.", |ui| {
+                                    configuration_item_ui("換圖時保留編輯", "開新圖時，把目前的編輯也套到新圖上。", |ui| {
                                         ui.styled_checkbox(&mut state.persistent_settings.keep_edits, "");
                                     }, ui);
 
-                                    configuration_item_ui("Redraw every frame", "Turns off optimisations and redraws everything each frame. This will consume more CPU but gives you instant feedback if new images come in or if modifications are made. A restart is required to take effect.", |ui| {
+                                    configuration_item_ui("每一格都重畫", "關掉省電最佳化，每一格都重畫。比較耗 CPU，但新圖或修改會立刻顯示。要重開程式才生效。", |ui| {
                                         ui.styled_checkbox(&mut state.persistent_settings.force_redraw, "");
                                     }, ui);
 
-                                    configuration_item_ui("Use mipmaps", "When zooming out, less memory will be used. Faster performance, but blurry.", |ui| {
+                                    configuration_item_ui("使用 Mipmap", "縮小看圖時比較省記憶體、比較快，但會比較糊。", |ui| {
                                         if ui.styled_checkbox(&mut state.persistent_settings.use_mipmaps, "").changed(){
                                             state.send_frame(crate::utils::Frame::UpdateTexture);
                                         }
                                     }, ui);
 
-                                    configuration_item_ui("Fit image on window resize", "Fits the image to the window while resizing.", |ui| {
+                                    configuration_item_ui("改變視窗大小時重新縮放到合適大小", "拉視窗大小時，圖跟著縮放到放得下。", |ui| {
                                         ui.styled_checkbox(&mut state.persistent_settings.fit_image_on_window_resize, "");
                                     }, ui);
 
-                                    configuration_item_ui("Zoom multiplier", "Multiplier of how fast the image will change size when using your mouse wheel or trackpad.", |ui| {
+                                    configuration_item_ui("縮放速度", "用滑鼠滾輪或觸控板縮放時，圖變大變小的速度。", |ui| {
                                         ui.add(egui::DragValue::new(&mut state.persistent_settings.zoom_multiplier).range(0.05..=10.0).speed(0.01));
                                     }, ui);
 
                                     #[cfg(target_os = "macos")]
-                                    configuration_item_ui("Pan with two fingers", "Two fingers on the trackpad move the image and a pinch zooms. Off, two fingers zoom like the mouse wheel, as on other systems.", |ui| {
+                                    configuration_item_ui("兩指移動圖片", "觸控板兩指移動圖片、捏合縮放。關掉的話兩指跟滾輪一樣是縮放。", |ui| {
                                         ui.styled_checkbox(&mut state.persistent_settings.trackpad_pans, "");
                                     }, ui);
 
                                     configuration_item_ui(
-                                        "Auto scale to fit",
-                                        "Automatically scale images up to fit the window.",
+                                        "自動放大到填滿視窗",
+                                        "小圖也自動放大到填滿視窗。",
                                         |ui| {
                                             ui.styled_checkbox(&mut state.persistent_settings.auto_scale, "");
                                         },
@@ -215,11 +215,15 @@ pub fn settings_ui(ctx: &Context, state: &mut OculanteState) {
                                     );
 
                                     #[cfg(not(any(target_os = "netbsd", target_os = "freebsd")))]
-                                    configuration_item_ui("Borderless mode", "Prevents drawing OS window decorations. A restart is required to take effect.", |ui| {
+                                    configuration_item_ui("無邊框視窗", "不顯示系統的視窗標題列。要重開程式才生效。", |ui| {
                                         ui.styled_checkbox(&mut state.persistent_settings.borderless, "");
                                     }, ui);
 
-                                    configuration_item_ui("Minimum window size", "Set the minimum size of the main window.", |ui| {
+                                    configuration_item_ui("開啟時最大化", "開程式時視窗直接放到最大（不是全螢幕，工作列還看得到）。下次開程式生效。", |ui| {
+                                        ui.styled_checkbox(&mut state.persistent_settings.start_maximized, "");
+                                    }, ui);
+
+                                    configuration_item_ui("視窗最小尺寸", "主視窗最小可以縮到多大。", |ui| {
                                         ui.horizontal(|ui| {
                                             ui.add(egui::DragValue::new(&mut state.persistent_settings.min_window_size.0).range(1..=2000).prefix("x : ").speed(0.01));
                                             ui.add(egui::DragValue::new(&mut state.persistent_settings.min_window_size.1).range(1..=2000).prefix("y : ").speed(0.01));
@@ -228,14 +232,14 @@ pub fn settings_ui(ctx: &Context, state: &mut OculanteState) {
                                     }, ui);
 
 
-                                    configuration_item_ui("Visit GitHub Repository", "Check out the source code, request a feature, submit a bug, or leave a star if you like it!", |ui| {
+                                    configuration_item_ui("官方 GitHub 頁面", "看原始碼、許願新功能或回報問題（這是本機改版，問題請先確認官方版也有）。", |ui| {
                                         if ui.link("Check it out!").on_hover_text("https://github.com/woelper/oculante").clicked() {
                                             _ = open::that("https://github.com/woelper/oculante");
                                         }
                                     }, ui);
 
-                                    configuration_item_ui("Reset all settings", "Reset Oculante to default settings.", |ui| {
-                                        if ui.button("Reset").clicked() {
+                                    configuration_item_ui("全部設定還原預設", "把所有設定恢復成預設值。", |ui| {
+                                        if ui.button("還原").clicked() {
                                             state.persistent_settings = Default::default();
                                             apply_theme(state, ctx);
                                         }
@@ -244,20 +248,20 @@ pub fn settings_ui(ctx: &Context, state: &mut OculanteState) {
 
                                 });
 
-                                let visual = ui.heading("Visual");
+                                let visual = ui.heading("外觀");
                                 if SettingsState::Visual == scroll_to {
                                     visual.scroll_to_me(Some(Align::TOP));
                                 }
                                 light_panel(ui, |ui| {
-                                    configuration_item_ui("Color theme", "Customize the look and feel.", |ui| {
+                                    configuration_item_ui("色彩主題", "介面要深色還是淺色。", |ui| {
                                         egui::ComboBox::from_id_salt("Color theme")
                                         .selected_text(format!("{:?}", state.persistent_settings.theme))
                                         .show_ui(ui, |ui| {
-                                            let mut r = ui.selectable_value(&mut state.persistent_settings.theme, ColorTheme::Dark, "Dark");
-                                            if ui.selectable_value(&mut state.persistent_settings.theme, ColorTheme::Light, "Light").changed() {
+                                            let mut r = ui.selectable_value(&mut state.persistent_settings.theme, ColorTheme::Dark, "深色");
+                                            if ui.selectable_value(&mut state.persistent_settings.theme, ColorTheme::Light, "淺色").changed() {
                                                 r.mark_changed();
                                             }
-                                            if ui.selectable_value(&mut state.persistent_settings.theme, ColorTheme::System, "Same as system").clicked() {
+                                            if ui.selectable_value(&mut state.persistent_settings.theme, ColorTheme::System, "跟系統一樣").clicked() {
                                                 r.mark_changed();
                                             }
 
@@ -267,7 +271,7 @@ pub fn settings_ui(ctx: &Context, state: &mut OculanteState) {
                                         });
                                     }, ui);
 
-                                    configuration_item_ui("Scale", "Adjust the User Interface scale to be larger or smaller.", |ui| {
+                                    configuration_item_ui("介面大小", "介面文字和按鈕放大或縮小。", |ui| {
                                         let scale = ui.add(egui::DragValue::new(&mut state.persistent_settings.ui_scale)
                                             .range(0.1..=4.0).speed(0.01));
                                         // Apply the scale once the value is final. Applying it while dragging
@@ -278,7 +282,7 @@ pub fn settings_ui(ctx: &Context, state: &mut OculanteState) {
                                         }
                                     }, ui);
 
-                                   configuration_item_ui("Accent color", "Customize the primary color used in the UI.", |ui| {
+                                   configuration_item_ui("強調色", "介面上主要按鈕和選取的顏色。", |ui| {
                                         if ui
                                         .color_edit_button_srgb(&mut state.persistent_settings.accent_color)
                                         .changed()
@@ -288,55 +292,55 @@ pub fn settings_ui(ctx: &Context, state: &mut OculanteState) {
                                         }
                                     }, ui);
 
-                                    configuration_item_ui("Background color", "The color used as a background for images.", |ui| {
+                                    configuration_item_ui("背景色", "圖片後面的背景顏色。", |ui| {
                                         if ui.color_edit_button_srgb(&mut state.persistent_settings.background_color).changed() {
                                             state.persistent_settings.background_color_is_custom = true;
                                         }
                                     }, ui);
 
-                                    configuration_item_ui("Transparency Grid", "Replaces image transparency with a checker background.", |ui| {
+                                    configuration_item_ui("透明格紋", "透明的地方用灰白格子顯示。", |ui| {
                                         ui.styled_checkbox(&mut state.persistent_settings.show_checker_background, "");
                                     }, ui);
 
-                                    configuration_item_ui("Draw frame around image", "Draws a frame around images which can help see its edges when there are many transparent areas. It is centered on the outmost pixel.", |ui| {
+                                    configuration_item_ui("圖片外框", "在圖片四周畫一圈框，透明區域多的圖比較看得出邊界。", |ui| {
                                         ui
                                         .styled_checkbox(&mut state.persistent_settings.show_frame, "");
                                     }, ui);
 
-                                    configuration_item_ui("Interpolate when zooming in", "When zooming in, do you prefer to see individual pixels or an interpolation?", |ui| {
+                                    configuration_item_ui("放大時平滑", "放大看圖時，要看到一格一格的像素，還是平滑處理？", |ui| {
                                         if ui.styled_checkbox(&mut state.persistent_settings.linear_mag_filter, "").changed(){
                                             state.send_frame(crate::utils::Frame::UpdateTexture);
                                         }
                                     }, ui);
 
-                                    configuration_item_ui("Interpolate when zooming out", "When zooming out, do you prefer crisper or smoother pixels?", |ui| {
+                                    configuration_item_ui("縮小時平滑", "縮小看圖時，要銳利一點還是平滑一點？", |ui| {
                                         if ui.styled_checkbox(&mut state.persistent_settings.linear_min_filter, "").changed() {
                                             state.send_frame(crate::utils::Frame::UpdateTexture);
                                         }
                                     }, ui);
 
-                                    configuration_item_ui("Zen mode", "Hides all UI and fits images to the frame.", |ui| {
+                                    configuration_item_ui("專注模式", "隱藏所有介面，圖片填滿視窗。", |ui| {
                                         if ui.styled_checkbox(&mut state.persistent_settings.zen_mode, "").changed(){
                                             set_title(ctx, state);
                                         }
                                     }, ui);
 
-                                    configuration_item_ui("Zen mode cursor timeout", "Hides the mouse cursor after this many seconds of inactivity while in zen mode. Set to 0 to disable.", |ui| {
+                                    configuration_item_ui("專注模式滑鼠隱藏秒數", "專注模式下滑鼠不動幾秒後隱藏游標，0 是不隱藏。", |ui| {
                                         ui.add(egui::DragValue::new(&mut state.persistent_settings.zen_mode_cursor_timeout).range(0.0..=15.0).speed(0.1));
                                     }, ui);
 
-                                    configuration_item_ui("Zen mode enabled notification", "Shows a notification when zen mode is turned on.", |ui| {
+                                    configuration_item_ui("開專注模式時提示", "開啟專注模式時跳出提示。", |ui| {
                                         ui.styled_checkbox(&mut state.persistent_settings.show_zen_mode_notification, "");
                                     }, ui);
 
 
                                     // TODO: add more options here
                                     ui.horizontal(|ui| {
-                                        ui.label("Window title");
+                                        ui.label("視窗標題");
                                         if ui
                                         .text_edit_singleline(&mut state.persistent_settings.title_format)
                                         .on_hover_text(
-                                            "Configures the window title. Valid options are: {APP}, {VERSION}, {FULLPATH}, {FILENAME}, {NUM}, and {RES}.",
+                                            "視窗標題的格式，可用：{APP} 程式名、{VERSION} 版本、{FULLPATH} 完整路徑、{FILENAME} 檔名、{NUM} 第幾張、{RES} 解析度。",
                                         )
                                         .changed()
                                         {
@@ -347,7 +351,7 @@ pub fn settings_ui(ctx: &Context, state: &mut OculanteState) {
                                 });
 
 
-                                let input = ui.heading("Input");
+                                let input = ui.heading("快捷鍵");
                                 if SettingsState::Input == scroll_to {
                                     input.scroll_to_me(Some(Align::TOP));
                                 }
@@ -355,14 +359,14 @@ pub fn settings_ui(ctx: &Context, state: &mut OculanteState) {
                                     keybinding_ui(state, ui);
                                 });
 
-                                let decoders = ui.heading("Decoders");
+                                let decoders = ui.heading("解碼");
                                 if SettingsState::Decoders == scroll_to {
                                     decoders.scroll_to_me(Some(Align::TOP));
                                 }
                                 light_panel(ui, |ui| {
                                     configuration_item_ui(
-                                        "SVG scale",
-                                        "Adjusts resolution that SVGs are displayed at.",
+                                        "SVG 放大倍率",
+                                        "SVG 圖要用多大的解析度顯示。",
                                         |ui| {
                                             let changed = ui
                                                 .add(
@@ -388,8 +392,8 @@ pub fn settings_ui(ctx: &Context, state: &mut OculanteState) {
                                         ui,
                                     );
                                     configuration_item_ui(
-                                        "Color management",
-                                        "Images with a color profile, like photos from phones in Display P3, are converted to sRGB, so their colors are right. Off, the colors are shown as they are stored in the file.",
+                                        "色彩管理",
+                                        "有色彩描述檔的圖（例如手機拍的 Display P3 照片）會轉成 sRGB，顏色才正確。關掉就照檔案裡存的顏色顯示。",
                                         |ui| {
                                             if ui
                                                 .styled_checkbox(&mut state.persistent_settings.decoders.color_management, "")
@@ -403,13 +407,13 @@ pub fn settings_ui(ctx: &Context, state: &mut OculanteState) {
                                     );
                                 });
 
-                                let debug = ui.heading("Debug");
+                                let debug = ui.heading("除錯");
                                 if SettingsState::Debug == scroll_to {
                                     debug.scroll_to_me(Some(Align::TOP));
                                 }
                                 light_panel(ui, |ui| {
                                     #[cfg(debug_assertions)]
-                                    configuration_item_ui("Send test message", "Send some messages.", |ui| {
+                                    configuration_item_ui("測試通知", "跳出幾則測試訊息。", |ui| {
                                         if ui.button("Info").clicked() {
                                             state.send_message_info("Test");
                                         }
@@ -421,15 +425,15 @@ pub fn settings_ui(ctx: &Context, state: &mut OculanteState) {
                                         }
                                     }, ui);
 
-                                    configuration_item_ui("Enable experimental features", "Turn on features that are not yet finished.", |ui| {
+                                    configuration_item_ui("實驗功能", "開啟還沒做完的功能（例如標註）。", |ui| {
                                         ui.styled_checkbox(&mut state.persistent_settings.experimental_features, "");
                                     }, ui);
 
-                                    configuration_item_ui("Thumbnails", "Functionality to test thumbnail generation.", |ui| {
-                                        if ui.button("Delete thumbnails").clicked() {
+                                    configuration_item_ui("縮圖", "縮圖快取的工具。", |ui| {
+                                        if ui.button("清掉縮圖快取").clicked() {
                                             _ = get_disk_cache_path().map(remove_dir_all);
                                         }
-                                        if ui.button("Open thumbnails directory").clicked() {
+                                        if ui.button("開啟縮圖資料夾").clicked() {
                                             std::thread::spawn(||{
                                                 _ = get_disk_cache_path().map(open::that);
                                             });
@@ -437,7 +441,7 @@ pub fn settings_ui(ctx: &Context, state: &mut OculanteState) {
 
                                     }, ui);
 
-                                    configuration_item_ui("Version", "Build version and commit hash. This is useful when reporting bugs.", |ui| {
+                                    configuration_item_ui("版本", "版本和建置編號，回報問題時用得到。", |ui| {
                                         ui.label(detailed_version());
                                     }, ui);
                                 });
@@ -507,10 +511,10 @@ fn keybinding_ui(state: &mut OculanteState, ui: &mut Ui) {
     let has_keys = !current.keys.is_empty();
 
     ui.horizontal(|ui| {
-        ui.label_unselectable("While this is open, regular shortcuts will not work.");
+        ui.label_unselectable("這個視窗開著時，一般快捷鍵不會作用。");
         if !has_keys {
             ui.label_unselectable(
-                egui::RichText::new("Please press & hold a key").color(accent_color(ui.ctx())),
+                egui::RichText::new("請按住要設定的按鍵").color(accent_color(ui.ctx())),
             );
         }
     });
@@ -532,13 +536,13 @@ fn keybinding_ui(state: &mut OculanteState, ui: &mut Ui) {
                 ui.label_unselectable(lookup(&s, event));
                 if has_keys {
                     if ui
-                        .button(format!("Assign {}", keypresses_as_string(&current)))
+                        .button(format!("設成 {}", keypresses_as_string(&current)))
                         .clicked()
                     {
                         *shortcut = current.clone();
                     }
                 } else {
-                    ui.add_enabled(false, egui::Button::new("Press key(s)..."));
+                    ui.add_enabled(false, egui::Button::new("請按鍵…"));
                 }
                 ui.end_row();
             }

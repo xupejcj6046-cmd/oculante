@@ -121,19 +121,19 @@ pub fn info_ui(
             // The images of a file that holds several
             if state.sequence().is_some() {
                 ui.vertical_centered_justified(|ui| {
-                    ui.styled_collapsing("Sequence", |ui| sequence_ui(ui, state));
+                    ui.styled_collapsing("多頁圖片", |ui| sequence_ui(ui, state));
                 });
             }
 
             // SECTION 3: Compare
             ui.vertical_centered_justified(|ui| {
-                ui.styled_collapsing("Compare", |ui| {
+                ui.styled_collapsing("比較", |ui| {
 
                     if state.persistent_settings.max_cache == 0 {
-                        ui.label("Warning! Set your cache to more than 0 in settings for this to be fast.");
+                        ui.label("提醒：設定裡的預先載入張數要大於 0，比較才會快。");
                     }
-                    ui.styled_checkbox(&mut state.persistent_settings.compare_keep_view, "Persistent zoom")
-                        .on_hover_text("Keep the current zoom and pan when switching between images in this list.");
+                    ui.styled_checkbox(&mut state.persistent_settings.compare_keep_view, "保持縮放")
+                        .on_hover_text("在這份清單裡切換圖片時，保留目前的縮放和位置。");
                     ui.vertical_centered_justified(|ui| {
                         dark_panel(ui, |ui| {
                             let browser_button = ui.button(format!("{FOLDER} Open another image..."));
@@ -225,13 +225,13 @@ pub fn info_ui(
 
             // SECTION 4: Alpha tools + palette + measure + tiling
             if state.current_image.is_some() {
-                ui.styled_collapsing("Alpha tools", |ui| {
+                ui.styled_collapsing("透明度工具", |ui| {
                     ui.vertical_centered_justified(|ui| {
                         dark_panel(ui, |ui| {
                             if let Some(img) = &state.current_image {
                                 if ui
-                                    .button("Show alpha bleed")
-                                    .on_hover_text("Highlight pixels with zero alpha and color information")
+                                    .button("顯示透明處藏的顏色")
+                                    .on_hover_text("標出完全透明、但還留著顏色資料的像素")
                                     .clicked()
                                 {
                                     state.edit_state.result_pixel_op = highlight_bleed(img);
@@ -239,9 +239,9 @@ pub fn info_ui(
                                     ui.ctx().request_repaint();
                                 }
                                 if ui
-                                    .button("Show semi-transparent pixels")
+                                    .button("顯示半透明像素")
                                     .on_hover_text(
-                                        "Highlight pixels that are neither fully opaque nor fully transparent",
+                                        "標出不是全透明也不是全不透明的像素",
                                     )
                                     .clicked()
                                 {
@@ -249,7 +249,7 @@ pub fn info_ui(
                                     state.send_frame(crate::utils::Frame::UpdateTexture);
                                     ui.ctx().request_repaint();
                                 }
-                                if ui.button("Reset image").clicked() {
+                                if ui.button("還原圖片").clicked() {
                                     state.edit_state.result_pixel_op = Default::default();
 
                                     state.send_frame(crate::utils::Frame::UpdateTexture);
@@ -266,7 +266,7 @@ pub fn info_ui(
                 }
 
                 ui.horizontal(|ui| {
-                    ui.label("Tiling");
+                    ui.label("拼貼");
                     // The slider fills the row, its value is at the right edge like the
                     // others. The value takes 40 points.
                     let spacing = ui.spacing().item_spacing.x;
@@ -372,11 +372,11 @@ fn sequence_ui(ui: &mut Ui, state: &mut OculanteState) {
                         show = Some(item);
                     }
                     ui.vertical(|ui| {
-                        ui.label(format!("Item {}", item + 1));
+                        ui.label(format!("第 {} 張", item + 1));
                         if let Some([width, height]) = size {
                             ui.label(format!("{width}x{height}"));
                         }
-                        if ui.button("Compare").clicked() {
+                        if ui.button("比較").clicked() {
                             compare = Some(item);
                         }
                     });
@@ -397,20 +397,20 @@ fn advanced_ui(ui: &mut Ui, state: &mut OculanteState) {
     if let Some(info) = &state.image_metadata {
         info_row(
             ui,
-            |ui| ui.label("Number of colors"),
+            |ui| ui.label("顏色數"),
             format!("{}", info.num_colors),
         );
         info_row(
             ui,
-            |ui| ui.label("Fully transparent"),
+            |ui| ui.label("全透明像素"),
             format!(
                 "{:.2}%",
                 (info.num_transparent_pixels as f32 / info.num_pixels as f32) * 100.
             ),
         );
-        info_row(ui, |ui| ui.label("Pixels"), format!("{}", info.num_pixels));
+        info_row(ui, |ui| ui.label("像素數"), format!("{}", info.num_pixels));
         if let Some(name) = &info.color_profile {
-            info_row(ui, |ui| ui.label("Color profile"), name);
+            info_row(ui, |ui| ui.label("色彩描述檔"), name);
         }
 
         if !info.exif.is_empty() {

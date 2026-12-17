@@ -64,6 +64,8 @@ pub struct PersistentSettings {
     pub title_format: String,
     pub info_enabled: bool,
     pub edit_enabled: bool,
+    /// 編輯面板顯示原本的完整工具，而不是簡單編輯
+    pub advanced_edit: bool,
     pub show_checker_background: bool,
     pub show_minimap: bool,
     pub show_frame: bool,
@@ -86,6 +88,8 @@ pub struct PersistentSettings {
     /// Automatically scale/zoom the image to fit the frame
     pub auto_scale: bool,
     pub borderless: bool,
+    /// 開程式時視窗最大化
+    pub start_maximized: bool,
     pub min_window_size: (u32, u32),
     pub experimental_features: bool,
     /// Tunables for decoders, such as max memory usage
@@ -114,6 +118,7 @@ impl Default for PersistentSettings {
             title_format: "{APP} | {VERSION} | {FULLPATH}".into(),
             info_enabled: Default::default(),
             edit_enabled: Default::default(),
+            advanced_edit: false,
             show_checker_background: Default::default(),
             show_minimap: Default::default(),
             show_frame: Default::default(),
@@ -131,6 +136,7 @@ impl Default for PersistentSettings {
             stamps: Stamp::TILES,
             auto_scale: false,
             borderless: false,
+            start_maximized: false,
             min_window_size: (100, 100),
             experimental_features: false,
             decoders: Default::default(),

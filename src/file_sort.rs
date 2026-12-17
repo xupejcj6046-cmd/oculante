@@ -24,11 +24,11 @@ pub enum SortBy {
 impl SortBy {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Name => "Name",
-            Self::Modified => "Date modified",
-            Self::Created => "Date created",
-            Self::Size => "Size",
-            Self::Type => "Type",
+            Self::Name => "名稱",
+            Self::Modified => "修改日期",
+            Self::Created => "建立日期",
+            Self::Size => "大小",
+            Self::Type => "類型",
         }
     }
 }
