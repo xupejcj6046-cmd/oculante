@@ -479,7 +479,18 @@ pub fn edit_ui(ui: &mut egui::Ui, state: &mut OculanteState) {
                 #[cfg(feature = "file_open")]
                 if state.current_image.is_some()
                     && ui.button("另存新檔…").clicked() {
-                        let start_directory = state.volatile_settings.last_open_directory.clone();
+                        let formats = state
+                            .volatile_settings
+                            .encoding_options
+                            .iter()
+                            .map(|e| e.ext())
+                            .collect::<Vec<_>>();
+                        let formats = formats.iter().map(|e| e.as_str()).collect::<Vec<_>>();
+                        let (start_directory, file_name) = crate::filebrowser::save_as_start(
+                            crate::ui::simple_edit::image_file(state).as_deref(),
+                            &state.volatile_settings.last_open_directory,
+                            &formats,
+                        );
 
                         let image_to_save = state.edit_state.result_pixel_op.clone();
                         let msg_sender = state.message_channel.0.clone();
@@ -489,6 +500,7 @@ pub fn edit_ui(ui: &mut egui::Ui, state: &mut OculanteState) {
                         std::thread::spawn(move || {
                             let file_dialog_result = rfd::FileDialog::new()
                                 .set_directory(start_directory)
+                                .set_file_name(file_name)
                                 .save_file();
 
                                 if let Some(file_path) = file_dialog_result {
@@ -527,6 +539,19 @@ pub fn edit_ui(ui: &mut egui::Ui, state: &mut OculanteState) {
                 #[cfg(not(feature = "file_open"))]
                 if state.current_image.is_some() {
                     if ui.button("另存新檔…").clicked() {
+                        let formats = state
+                            .volatile_settings
+                            .encoding_options
+                            .iter()
+                            .map(|e| e.ext())
+                            .collect::<Vec<_>>();
+                        let formats = formats.iter().map(|e| e.as_str()).collect::<Vec<_>>();
+                        filebrowser::prepare_save_as(
+                            ui.ctx(),
+                            crate::ui::simple_edit::image_file(state).as_deref(),
+                            &state.volatile_settings.last_open_directory,
+                            &formats,
+                        );
                         crate::ui::open_popup(ui.ctx(), Id::new(window_id::SAVE));
                     }
 

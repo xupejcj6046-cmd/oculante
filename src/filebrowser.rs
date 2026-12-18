@@ -72,6 +72,68 @@ pub fn browse_modal<F: FnMut(&PathBuf)>(
     }
 }
 
+/// 另存新檔從哪裡開始：這張圖所在的資料夾，檔名是原檔名加「_編輯」，副檔名能存就照原本的。
+/// 網路圖、沒有檔案時從上次的資料夾開始，檔名照舊是 unnamed。`formats` 是能存的副檔名。
+pub fn save_as_start(source: Option<&Path>, fallback: &Path, formats: &[&str]) -> (PathBuf, String) {
+    let fallback_ext = if formats.contains(&"png") {
+        "png"
+    } else {
+        formats.first().copied().unwrap_or("png")
+    };
+    let Some(source) = source else {
+        return (fallback.to_path_buf(), format!("unnamed.{fallback_ext}"));
+    };
+    let dir = source
+        .parent()
+        .filter(|d| d.is_dir())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| fallback.to_path_buf());
+    let stem = source
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unnamed".into());
+    let ext = source
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .map(|e| match e.as_str() {
+            "jpeg" | "jpe" | "jfif" => "jpg".to_string(),
+            _ => e,
+        })
+        .filter(|e| formats.contains(&e.as_str()))
+        .unwrap_or_else(|| fallback_ext.to_string());
+    // 已經有「_編輯」就往後編號，直接按存檔不會蓋掉上次存的
+    let name = (1..1000)
+        .map(|n| match n {
+            1 => format!("{stem}_編輯.{ext}"),
+            n => format!("{stem}_編輯{n}.{ext}"),
+        })
+        .find(|name| !dir.join(name).exists())
+        .unwrap_or_else(|| format!("{stem}_編輯.{ext}"));
+    (dir, name)
+}
+
+/// 打開 Oculante 自己的存檔視窗前呼叫：從 [`save_as_start`] 的資料夾和檔名開始
+pub fn prepare_save_as(ctx: &egui::Context, source: Option<&Path>, fallback: &Path, formats: &[&str]) {
+    let (dir, filename) = save_as_start(source, fallback, formats);
+    ctx.data_mut(|w| {
+        let last_dir = w
+            .get_temp::<BrowserState>(Id::new("FBSTATE"))
+            .map(|s| s.last_dir)
+            .unwrap_or_default();
+        // 清掉上次的清單，存檔視窗才會讀新的資料夾
+        w.insert_temp(
+            Id::new("FBSTATE"),
+            BrowserState {
+                filename,
+                last_dir,
+                ..Default::default()
+            },
+        );
+        w.insert_temp(Id::new(START_PATH_ID), dir);
+    });
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Disk {
     name: String,
@@ -619,7 +681,7 @@ pub fn browse<F: FnMut(&PathBuf)>(
                                     }
                                 }
 
-                                if ui.button("   Save file   ".to_string()).clicked() {
+                                if ui.button("   存檔   ".to_string()).clicked() {
                                     state.search_active = false;
                                     state.search_term.clear();
                                     prev_path = Default::default();
@@ -938,12 +1000,53 @@ pub fn browse_for_image_path(state: &mut OculanteState) {
         ]
         .concat();
         let file_dialog_result = rfd::FileDialog::new()
-            .add_filter("All Supported Image Types", &uppercase_lowercase_ext)
-            .add_filter("All File Types", &["*"])
+            .add_filter("所有支援的圖片", &uppercase_lowercase_ext)
+            .add_filter("所有檔案", &["*"])
             .set_directory(start_directory)
             .pick_file();
         if let Some(file_path) = file_dialog_result {
             let _ = load_sender.send(file_path);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FORMATS: [&str; 5] = ["png", "jpg", "bmp", "webp", "avif"];
+
+    /// 另存新檔從圖所在的資料夾開始，檔名是原檔名加「_編輯」，jpeg 也存成 jpg
+    #[test]
+    fn save_as_starts_next_to_the_image() {
+        let dir = std::env::temp_dir().join("oculante_save_as_test");
+        _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let fallback = Path::new("C:/somewhere/else");
+        let (start, name) = save_as_start(Some(&dir.join("海島.JPEG")), fallback, &FORMATS);
+        assert_eq!(start, dir);
+        assert_eq!(name, "海島_編輯.jpg");
+        let (_, name) = save_as_start(Some(&dir.join("moss.png")), fallback, &FORMATS);
+        assert_eq!(name, "moss_編輯.png");
+        // 存不了的格式改存 png
+        let (_, name) = save_as_start(Some(&dir.join("photo.heic")), fallback, &FORMATS);
+        assert_eq!(name, "photo_編輯.png");
+        // 上次存過的不蓋掉，往後編號
+        fs::write(dir.join("moss_編輯.png"), b"").unwrap();
+        fs::write(dir.join("moss_編輯2.png"), b"").unwrap();
+        let (_, name) = save_as_start(Some(&dir.join("moss.png")), fallback, &FORMATS);
+        assert_eq!(name, "moss_編輯3.png");
+        _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 網路圖、資料夾不見了：從上次的資料夾開始
+    #[test]
+    fn save_as_without_a_folder_uses_the_last_one() {
+        let fallback = Path::new("C:/last/used");
+        let (start, name) = save_as_start(None, fallback, &FORMATS);
+        assert_eq!((start.as_path(), name.as_str()), (fallback, "unnamed.png"));
+        let gone = Path::new("Z:/沒有這個資料夾/圖.jpg");
+        let (start, name) = save_as_start(Some(gone), fallback, &FORMATS);
+        assert_eq!((start.as_path(), name.as_str()), (fallback, "圖_編輯.jpg"));
+    }
 }

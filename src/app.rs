@@ -1230,6 +1230,19 @@ impl eframe::App for OculanteApp {
 
             if key_pressed(ctx, state, Fullscreen) {
                 toggle_fullscreen(ctx, state);
+            } else {
+                // Esc 離開全螢幕（工具列全螢幕按鈕的提示這樣寫）。開著的視窗、選單、
+                // 拉框和標註要用 Esc 時讓給它們
+                let fullscreen = ctx.input(|i| i.viewport().fullscreen).unwrap_or(false);
+                let escape =
+                    ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::Escape));
+                let busy = state.window_was_open
+                    || egui::Popup::is_any_open(ctx)
+                    || state.edit_state.simple.cropping
+                    || state.edit_state.annotate.grab;
+                if crate::utils::escape_leaves_fullscreen(fullscreen, escape, busy) {
+                    toggle_fullscreen(ctx, state);
+                }
             }
             if key_pressed(ctx, state, Quit) {
                 _ = state.persistent_settings.save_blocking();

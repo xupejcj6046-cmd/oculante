@@ -960,6 +960,11 @@ pub fn disp_col_norm(col: [f32; 4], divisor: f32) -> String {
     )
 }
 
+/// 按 Esc 要不要離開全螢幕：只在全螢幕、沒有別的東西（視窗、選單、拉框、標註）要用 Esc 時
+pub fn escape_leaves_fullscreen(fullscreen: bool, escape: bool, busy: bool) -> bool {
+    fullscreen && escape && !busy
+}
+
 pub fn toggle_fullscreen(ctx: &egui::Context, state: &mut OculanteState) {
     let fullscreen = ctx.input(|i| i.viewport().fullscreen).unwrap_or(false);
     let anchor = match ctx.input(|i| i.viewport().inner_rect) {
@@ -1576,6 +1581,17 @@ fn is_dicom(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Esc 只在全螢幕、沒有別的東西要用 Esc 時離開全螢幕
+    #[test]
+    fn escape_leaves_fullscreen_only_when_nothing_else_wants_it() {
+        assert!(escape_leaves_fullscreen(true, true, false));
+        // 不是全螢幕：Esc 不切換，免得反而進入全螢幕
+        assert!(!escape_leaves_fullscreen(false, true, false));
+        // 視窗、選單、拉框、標註開著：Esc 給它們
+        assert!(!escape_leaves_fullscreen(true, true, true));
+        assert!(!escape_leaves_fullscreen(true, false, false));
+    }
 
     fn wheel(y: f32, modifiers: egui::Modifiers) -> egui::Event {
         egui::Event::MouseWheel {

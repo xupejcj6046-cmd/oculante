@@ -140,11 +140,11 @@ impl FileEncoder {
     pub fn ui(&mut self, ui: &mut Ui) {
         match self {
             FileEncoder::Jpg { quality } => {
-                ui.label("Quality");
+                ui.label("品質");
                 ui.styled_slider(quality, 0..=100);
             }
             FileEncoder::Png { compressionlevel } => {
-                ui.label("Compression Level");
+                ui.label("壓縮程度");
                 ui.horizontal_centered(|ui| {
                     let mut level = match *compressionlevel {
                         CompressionLevel::Fast => 0,
@@ -155,9 +155,9 @@ impl FileEncoder {
                     ui.styled_slider(&mut level, 0..=2);
 
                     let label = match level {
-                        0 => "(Fast)",
-                        1 => "(Default)",
-                        2 => "(Best)",
+                        0 => "（存得快）",
+                        1 => "（預設）",
+                        2 => "（檔案最小）",
                         _ => unreachable!(),
                     };
 

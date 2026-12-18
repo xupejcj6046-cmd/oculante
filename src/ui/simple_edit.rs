@@ -1035,10 +1035,20 @@ fn save_section(ui: &mut Ui, state: &mut OculanteState, ctx: &egui::Context) {
     if save_as {
         let image = state.edit_state.result_pixel_op.clone();
         let source = image_file(state);
-        let start = state.volatile_settings.last_open_directory.clone();
+        let formats = encoders.iter().map(|e| e.ext()).collect::<Vec<_>>();
+        let formats = formats.iter().map(|e| e.as_str()).collect::<Vec<_>>();
+        let (start, name) = crate::filebrowser::save_as_start(
+            source.as_deref(),
+            &state.volatile_settings.last_open_directory,
+            &formats,
+        );
         let sender = state.message_channel.0.clone();
         std::thread::spawn(move || {
-            if let Some(dest) = rfd::FileDialog::new().set_directory(start).save_file() {
+            if let Some(dest) = rfd::FileDialog::new()
+                .set_directory(start)
+                .set_file_name(name)
+                .save_file()
+            {
                 let message =
                     match save_edited(&image, source.as_deref(), &dest, plan.as_ref(), &encoders) {
                         Ok(m) => Message::info(&m),
@@ -1053,6 +1063,14 @@ fn save_section(ui: &mut Ui, state: &mut OculanteState, ctx: &egui::Context) {
     // Oculante 自己的存檔視窗
     #[cfg(not(feature = "file_open"))]
     if save_as {
+        let formats = encoders.iter().map(|e| e.ext()).collect::<Vec<_>>();
+        let formats = formats.iter().map(|e| e.as_str()).collect::<Vec<_>>();
+        filebrowser::prepare_save_as(
+            &ctx,
+            image_file(state).as_deref(),
+            &state.volatile_settings.last_open_directory,
+            &formats,
+        );
         open_popup(ctx, Id::new(window_id::SAVE));
     }
 
@@ -1138,7 +1156,7 @@ pub fn finish_crop(state: &mut OculanteState, apply: bool) {
     };
     // 調大小照原本的百分比
     let percent = resize_percent(&edit.image_op_stack, original);
-    let margins = crop.map(|v| (v.clamp(0., 1.) * 10000.).round() as u32);
+    let margins = crop_margins(crop);
     match find(&edit.image_op_stack, |op| matches!(op, ImageOperation::Crop(_))) {
         Some(i) => {
             edit.image_op_stack[i].operation = ImageOperation::Crop(margins);
@@ -1149,6 +1167,17 @@ pub fn finish_crop(state: &mut OculanteState, apply: bool) {
     if percent != 100 {
         set_resize_percent(&mut edit.image_op_stack, original, percent);
     }
+}
+
+/// 框存成裁切時的四邊，萬分之一為單位
+fn crop_margins(m: [f32; 4]) -> [u32; 4] {
+    m.map(|v| (v.clamp(0., 1.) * 10000.).round() as u32)
+}
+
+/// 框套用後實際裁出來的像素大小，和裁切本身用同一個算法，框上標的數字才會和存出來的一樣
+fn crop_pixel_size(m: [f32; 4], dims: (u32, u32)) -> (u32, u32) {
+    let window = cropped_range(&crop_margins(m), &dims);
+    (window[2], window[3])
 }
 
 /// 框的四邊，0 到 1：左、上、右、下
@@ -1404,10 +1433,10 @@ fn crop_canvas(
         painter.rect_filled(handle, 1., WHITE);
         painter.rect_stroke(handle, 1., Stroke::new(1., BLACK), StrokeKind::Outside);
     }
-    let px = (
-        (r.width() / geo.scale).round() as u32,
-        (r.height() / geo.scale).round() as u32,
-    );
+    let px = simple
+        .crop
+        .map(|m| crop_pixel_size(m, geo.dimensions))
+        .unwrap_or_default();
     let label_pos = pos2(r.min.x + 4., (r.min.y - 4.).max(image_screen.min.y + 16.));
     let galley = painter.layout_no_wrap(
         format!("{} × {}", px.0, px.1),
@@ -1478,6 +1507,28 @@ mod tests {
 
     fn ops(stack: &[ImgOpItem]) -> Vec<ImageOperation> {
         stack.iter().map(|i| i.operation.clone()).collect()
+    }
+
+    /// 框上標的大小和套用後裁出來的一樣：410×548 那種框以前標 410、存出 409
+    #[test]
+    fn the_box_label_matches_the_cut() {
+        let dims = (750u32, 1000u32);
+        let input = image::DynamicImage::new_rgba8(dims.0, dims.1);
+        // 實測那次的框，和幾個邊界落在半像素上的框
+        let boxes: [[f32; 4]; 4] = [
+            [0.18533, 0.13512, 0.26801, 0.31688],
+            [0.1, 0.1, 0.1, 0.1],
+            [0.00067, 0.00049, 0.33361, 0.50051],
+            [0.0, 0.0, 0.0, 0.0],
+        ];
+        for m in boxes {
+            let label = crop_pixel_size(m, dims);
+            let mut img = input.clone();
+            ImageOperation::Crop(crop_margins(m))
+                .process_image(&mut img)
+                .unwrap();
+            assert_eq!(label, (img.width(), img.height()), "框 {m:?}");
+        }
     }
 
     /// 轉四次右轉回到原樣，裁切框也回到原位
