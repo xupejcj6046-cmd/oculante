@@ -24,9 +24,9 @@ pub(super) fn menu_ui(
                 ui.set_min_width(150.);
                 ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
                     reset = ui
-                        .add_enabled(any_turned, egui::Button::new("Reset rotation"))
+                        .add_enabled(any_turned, egui::Button::new("轉回正"))
                         .clicked();
-                    delete = ui.button("Delete").clicked();
+                    delete = ui.button("刪除").clicked();
                 });
             });
         });

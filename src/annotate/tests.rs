@@ -482,7 +482,7 @@ fn a_line_is_an_arrow_without_a_head() {
     assert!(!hits(&line, &mapping, [100., 80.], 2.));
     assert!(!hits(&line, &mapping, [x, y], 1.), "no head to hit");
     assert!(!hits(&line, &mapping, [160., 50.], 2.), "not past its end");
-    assert_eq!(line.label(), "Line");
+    assert_eq!(line.label(), "直線");
     assert!(Annotation::new(Shape::Line([1, -1]), red, 6, [50, 50]).is_empty());
     assert_eq!(
         serde_json::to_string(&line.shape).unwrap(),
@@ -2121,4 +2121,86 @@ fn boxes_fit_the_lines_on_a_stretched_image() {
         (bounds.drawn[2] - (middle[0] + corner)).abs() < 0.5,
         "{bounds:?}"
     );
+}
+
+/// 實心方框、圓框：裡面整塊塗滿、點裡面也點得到；空心的裡面不動
+#[test]
+fn filled_frames_and_circles_are_solid() {
+    let img = gradient(200, 200);
+    let mapping = Mapping::new(&[], (200, 200));
+    let mut frame = Annotation::new(Shape::Rect([80, 60]), [0, 0, 255, 255], 4, [20, 20]);
+    let hollow = drawn_at_once(&img, std::slice::from_ref(&frame), &mapping);
+    assert_eq!(hollow.get_pixel(60, 50), img.get_pixel(60, 50), "空心的裡面不動");
+    assert!(!hits(&frame, &mapping, [60., 50.], 2.));
+    frame.filled = true;
+    let solid = drawn_at_once(&img, std::slice::from_ref(&frame), &mapping);
+    assert_eq!(solid.get_pixel(60, 50).0, [0, 0, 255, 255]);
+    assert_eq!(solid.get_pixel(150, 150), img.get_pixel(150, 150), "外面不動");
+    assert!(hits(&frame, &mapping, [60., 50.], 2.), "實心的點裡面也算");
+
+    let mut circle = Annotation::new(Shape::Ellipse([80, 80]), [255, 0, 0, 255], 4, [100, 100]);
+    circle.filled = true;
+    let solid = drawn_at_once(&img, std::slice::from_ref(&circle), &mapping);
+    assert_eq!(solid.get_pixel(140, 140).0, [255, 0, 0, 255]);
+    assert_eq!(solid.get_pixel(102, 102), img.get_pixel(102, 102), "圓的外面、框的角落不動");
+    assert!(hits(&circle, &mapping, [140., 140.], 0.));
+    assert!(!hits(&circle, &mapping, [101., 101.], 0.));
+    // 舊的編輯紀錄沒有 filled，讀進來是空心
+    let json = serde_json::to_string(&ImageOperation::Annotate(vec![frame.clone()]))
+        .unwrap()
+        .replace(",\"filled\":true", "");
+    let back: ImageOperation = serde_json::from_str(&json).unwrap();
+    let ImageOperation::Annotate(list) = back else {
+        panic!()
+    };
+    assert!(!list[0].filled);
+}
+
+/// 塗抹馬賽克：塗過的地方變成格子，格子對齊整張圖，沒塗到的地方不動，不畫顏色
+#[test]
+fn a_mosaic_stroke_pixelates_where_it_was_brushed() {
+    let img = gradient(200, 100);
+    let mapping = Mapping::new(&[], (200, 100));
+    let mut stroke = Annotation::new(Shape::Pen(vec![[0, 0], [100, 0]]), [255, 0, 0, 255], 20, [40, 50]);
+    stroke.mosaic = 10;
+    assert!(stroke.is_mosaic());
+    assert_eq!(stroke.label(), "馬賽克");
+    let out = drawn_at_once(&img, std::slice::from_ref(&stroke), &mapping);
+    // 筆經過的格子：每格一個顏色，格子從 (0, 0) 起算每 10 像素一格
+    for (bx, by) in [(50, 40), (90, 50), (130, 40)] {
+        let first = out.get_pixel(bx, by);
+        for y in by..by + 10 {
+            for x in bx..bx + 10 {
+                assert_eq!(out.get_pixel(x, y), first, "at {x},{y}");
+            }
+        }
+        assert_ne!(first, img.get_pixel(bx, by), "有打碼");
+    }
+    // 離筆很遠的地方不動，也沒有畫上紅色
+    assert_eq!(out.get_pixel(100, 5), img.get_pixel(100, 5));
+    assert_eq!(out.get_pixel(5, 50), img.get_pixel(5, 50));
+    assert!(out.pixels().all(|p| p.0 != [255, 0, 0, 255]));
+    // 一筆一筆畫，跟一次畫一樣
+    let mut layer = AnnotationLayer::default();
+    let mut step = img.clone();
+    let mut second = stroke.clone();
+    second.offset = [40, 80];
+    layer.update(&mut step, std::slice::from_ref(&stroke), &mapping);
+    layer.update(&mut step, &[stroke.clone(), second.clone()], &mapping);
+    assert_eq!(step, drawn_at_once(&img, &[stroke, second], &mapping));
+}
+
+/// 拉直過的圖，標註跟著圖上的東西走
+#[test]
+fn annotations_follow_a_straightened_image() {
+    let ops = [item(ImageOperation::Straighten(1000))];
+    let mapping = Mapping::new(&ops, (400, 200));
+    let size = crate::adjust::straighten_size((400, 200), 10.);
+    assert_eq!(mapping.result, size);
+    // 中心還是中心
+    let at = mapping.to_result([200., 100.]);
+    assert!((at[0] - size.0 as f32 / 2.).abs() < 0.01, "{at:?}");
+    assert!((at[1] - size.1 as f32 / 2.).abs() < 0.01, "{at:?}");
+    let back = mapping.to_original(mapping.to_result([250., 80.]));
+    assert!((back[0] - 250.).abs() < 0.01 && (back[1] - 80.).abs() < 0.01);
 }

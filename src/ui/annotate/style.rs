@@ -30,6 +30,11 @@ pub struct Style {
     shade: [u8; 4],
     spot_oval: bool,
     spot_radius: u32,
+    /// 新的方框、圓框是實心的
+    filled: bool,
+    /// 塗抹馬賽克的筆刷多粗、格子多大，有圖之後才算
+    mosaic_width: u32,
+    mosaic_block: u32,
 }
 
 impl Default for Style {
@@ -54,6 +59,9 @@ impl Default for Style {
             number_color: white(),
             shadow: 0,
             shadow_size: 0,
+            filled: false,
+            mosaic_width: 0,
+            mosaic_block: 0,
         }
     }
 }
@@ -68,6 +76,11 @@ impl Style {
             self.blocks = (self.width * 3).max(8);
             self.counter_size = self.width * 7;
             self.shadow_size = self.width * 2;
+        }
+        if self.mosaic_width == 0 && original.0 > 0 && original.1 > 0 {
+            let short = original.0.min(original.1);
+            self.mosaic_width = (short / 25).clamp(12, 400);
+            self.mosaic_block = (short / 60).clamp(6, 100);
         }
     }
 
@@ -92,6 +105,16 @@ impl Style {
                 a.radius = self.spot_radius;
                 return Some(a);
             }
+            Tool::Mosaic => {
+                let mut a = Annotation::new(
+                    Shape::Pen(vec![[0, 0]]),
+                    [0, 0, 0, 255],
+                    self.mosaic_width.max(1),
+                    [0, 0],
+                );
+                a.mosaic = self.mosaic_block.max(2);
+                return Some(a);
+            }
             Tool::Redact => {
                 let style = self.redaction;
                 let shape = Shape::Redact {
@@ -112,7 +135,11 @@ impl Style {
         a.shadow = self.shadow;
         a.shadow_size = self.shadow_size;
         match tool {
-            Tool::Frame => a.radius = self.radius,
+            Tool::Frame => {
+                a.radius = self.radius;
+                a.filled = self.filled;
+            }
+            Tool::Circle => a.filled = self.filled,
             Tool::Text => a.font = self.font.clone(),
             Tool::Counter => a.number_color = self.number_color,
             _ => {}
@@ -122,6 +149,11 @@ impl Style {
 
     /// The next annotations look like the previous
     pub(super) fn remember(&mut self, a: &Annotation) {
+        if a.is_mosaic() {
+            self.mosaic_width = a.width;
+            self.mosaic_block = a.mosaic;
+            return;
+        }
         match &a.shape {
             Shape::Redact { style, .. } => {
                 self.redaction = *style;
@@ -142,10 +174,13 @@ impl Style {
             Shape::Rect(_) => {
                 self.width = a.width;
                 self.radius = a.radius;
+                self.filled = a.filled;
             }
-            Shape::Arrow(_) | Shape::Line(_) | Shape::Ellipse(_) | Shape::Pen(_) => {
-                self.width = a.width
+            Shape::Ellipse(_) => {
+                self.width = a.width;
+                self.filled = a.filled;
             }
+            Shape::Arrow(_) | Shape::Line(_) | Shape::Pen(_) => self.width = a.width,
             Shape::Stamp(_) => self.stamp_size = a.width,
             // its color is that of the others
             Shape::Counter(_) => {

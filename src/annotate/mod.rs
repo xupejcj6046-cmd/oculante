@@ -70,6 +70,12 @@ pub struct Annotation {
     /// How far its shadow reaches out of what it draws, 0 for none
     #[serde(default)]
     pub shadow_size: u32,
+    /// 方框、圓框塗滿（實心），不是只畫邊
+    #[serde(default)]
+    pub filled: bool,
+    /// 畫筆變成塗抹馬賽克：格子多大，0 是一般畫筆
+    #[serde(default)]
+    pub mosaic: u32,
 }
 
 pub(crate) fn white() -> [u8; 4] {
@@ -155,16 +161,16 @@ impl Stamp {
 
     pub(crate) fn name(self) -> &'static str {
         match self {
-            Stamp::Check => "Check",
-            Stamp::Cross => "Cross",
-            Stamp::Warning => "Warning",
-            Stamp::Error => "Error",
-            Stamp::Info => "Info",
-            Stamp::Plus => "Plus",
-            Stamp::Pin => "Pin",
-            Stamp::Clock => "Clock",
-            Stamp::Eye => "Eye",
-            Stamp::Search => "Search",
+            Stamp::Check => "打勾",
+            Stamp::Cross => "打叉",
+            Stamp::Warning => "警告",
+            Stamp::Error => "錯誤",
+            Stamp::Info => "資訊",
+            Stamp::Plus => "加號",
+            Stamp::Pin => "圖釘",
+            Stamp::Clock => "時鐘",
+            Stamp::Eye => "眼睛",
+            Stamp::Search => "搜尋",
         }
     }
 
@@ -259,7 +265,14 @@ impl Annotation {
             number_color: white(),
             shadow: 0,
             shadow_size: 0,
+            filled: false,
+            mosaic: 0,
         }
+    }
+
+    /// 用塗的馬賽克：畫筆塗過的地方打成格子
+    pub(crate) fn is_mosaic(&self) -> bool {
+        self.mosaic > 0 && matches!(self.shape, Shape::Pen(_))
     }
 
     /// Where it starts, in the image as it was loaded
@@ -400,10 +413,11 @@ impl Annotation {
         self.width.max(1) as f32
     }
 
-    /// A redaction and a spotlight have none
+    /// A redaction, a spotlight and a mosaic have none
     fn outline_width(&self) -> f32 {
         match self.shape {
             Shape::Redact { .. } | Shape::Spotlight { .. } => 0.,
+            _ if self.is_mosaic() => 0.,
             _ => self.outline as f32,
         }
     }
@@ -483,6 +497,7 @@ impl Annotation {
     pub(crate) fn casts_shadow(&self) -> bool {
         self.shadow > 0
             && self.shadow_size > 0
+            && !self.is_mosaic()
             && !matches!(self.shape, Shape::Redact { .. } | Shape::Spotlight { .. })
     }
 
@@ -498,22 +513,23 @@ impl Annotation {
     /// Its name in the list of annotations
     pub(crate) fn label(&self) -> String {
         match &self.shape {
-            Shape::Arrow(_) => "Arrow".into(),
-            Shape::Line(_) => "Line".into(),
-            Shape::Rect(_) => "Frame".into(),
-            Shape::Ellipse(_) => "Circle".into(),
-            Shape::Pen(_) => "Pen".into(),
-            Shape::Redact { .. } => "Redacted".into(),
-            Shape::Spotlight { .. } => "Spotlight".into(),
+            Shape::Arrow(_) => "箭頭".into(),
+            Shape::Line(_) => "直線".into(),
+            Shape::Rect(_) => "方框".into(),
+            Shape::Ellipse(_) => "圓框".into(),
+            Shape::Pen(_) if self.is_mosaic() => "馬賽克".into(),
+            Shape::Pen(_) => "畫筆".into(),
+            Shape::Redact { .. } => "遮蔽".into(),
+            Shape::Spotlight { .. } => "聚光".into(),
             Shape::Stamp(stamp) => stamp.name().into(),
-            Shape::Counter(number) => format!("Counter {number}"),
+            Shape::Counter(number) => format!("編號 {number}"),
             Shape::Text(text) => {
                 let line = text.lines().next().unwrap_or_default();
                 let mut short: String = line.chars().take(16).collect();
                 if short.len() < text.len() {
                     short.push('…');
                 }
-                format!("Text: {short}")
+                format!("文字：{short}")
             }
         }
     }

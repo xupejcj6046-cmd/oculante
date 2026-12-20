@@ -254,10 +254,10 @@ fn counters_count_on_from_the_highest() {
         6,
         "one removed in between is not counted again"
     );
-    assert_eq!(counter(3).label(), "Counter 3");
+    assert_eq!(counter(3).label(), "編號 3");
     assert_eq!(
         panel::names(&[counter(1), counter(2)]),
-        ["Counter 1", "Counter 2"]
+        ["編號 1", "編號 2"]
     );
 }
 
@@ -331,13 +331,14 @@ fn every_annotation_can_cast_a_shadow_off_at_first() {
         let a = style.new_annotation(tool).unwrap();
         assert!(!a.casts_shadow(), "{tool:?} has none at first");
     }
-    // switched on for one, the next ones have it, but for redactions and spotlights
+    // switched on for one, the next ones have it, but for redactions, spotlights and the
+    // mosaic, which hide or dim instead of drawing
     let mut arrow = style.new_annotation(Tool::Arrow).unwrap();
     arrow.shadow = 40;
     style.remember(&arrow);
     for tool in tools {
         let a = style.new_annotation(tool).unwrap();
-        let none = matches!(tool, Tool::Redact | Tool::Spotlight);
+        let none = matches!(tool, Tool::Redact | Tool::Spotlight | Tool::Mosaic);
         assert_eq!(a.casts_shadow(), !none, "{tool:?}");
     }
 }

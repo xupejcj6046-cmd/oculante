@@ -20,7 +20,7 @@ pub fn panel_ui(
     ui.scope(|ui| {
         ui.style_mut().visuals.collapsing_header_frame = true;
         ui.style_mut().visuals.indent_has_left_vline = false;
-        let header = egui::CollapsingHeader::new("Annotations")
+        let header = egui::CollapsingHeader::new("標註")
             .icon(crate::ui::caret_icon)
             .open(Some(state.open))
             .show_unindented(ui, |ui| {
@@ -106,6 +106,65 @@ pub fn panel_ui(
     changed
 }
 
+/// 簡單編輯的「畫圖」：選取鈕、六個工具（直線、箭頭、方框、圓框、文字、馬賽克）、
+/// 工具說明，下面是每個標註的卡片。跟進階面板用同一份標註，回傳編輯有沒有變。
+pub fn simple_panel_ui(ui: &mut Ui, stack: &mut Vec<ImgOpItem>, state: &mut AnnotateUi) -> bool {
+    let mut changed = false;
+    state.pointed_card = None;
+    state.popup_open = egui::Popup::is_any_open(ui.ctx());
+    // 進階面板的標註區塊也打開，切過去看得到同樣的工具
+    state.open = true;
+    let mut picked = None;
+    if select_button(ui, state.tool == Some(Tool::Select))
+        .on_hover_text(Tool::Select.hint())
+        .clicked()
+    {
+        picked = Some(Tool::Select);
+    }
+    let spacing = ui.spacing().item_spacing.x;
+    let width = ((ui.available_width() - spacing * 2.) / 3.).floor();
+    for row in Tool::SIMPLE.chunks(3) {
+        ui.horizontal(|ui| {
+            for &tool in row {
+                let button = egui::Button::new("").min_size(egui::vec2(width, 52.));
+                let on = state.tool == Some(tool);
+                let response = lit(ui, on, button);
+                let color = lit_color(ui, on, &response);
+                let icon = response.rect.translate(egui::vec2(0., -8.));
+                paint_icon(ui.painter(), icon, tool.icon(), color, 1.4);
+                ui.painter().text(
+                    egui::pos2(response.rect.center().x, response.rect.bottom() - 11.),
+                    egui::Align2::CENTER_CENTER,
+                    tool.name(),
+                    egui::FontId::proportional(12.),
+                    color,
+                );
+                if response.on_hover_text(tool.hint()).clicked() {
+                    picked = Some(tool);
+                }
+            }
+        });
+    }
+    if let Some(tool) = picked {
+        let (annotations, created) = annotations_or_new(stack);
+        changed |= created;
+        state.finish_typing(annotations);
+        state.tool = (state.tool != Some(tool)).then_some(tool);
+    }
+    let hint = match state.tool {
+        Some(tool) => tool.hint(),
+        None => "選一個工具，在圖上拖曳；再按一次同一個工具就可以拖動圖片",
+    };
+    ui.label(egui::RichText::new(hint).small());
+    if let Some(annotations) = annotations_mut(stack) {
+        if !annotations.is_empty() {
+            ui.add_space(4.);
+        }
+        cards_ui(ui, annotations, state);
+    }
+    changed
+}
+
 /// As wide as the box of the tools, tinted while it is on
 pub(crate) fn select_button(ui: &mut Ui, on: bool) -> egui::Response {
     let (selected_fill, selected_text) = selection_colors(ui);
@@ -138,7 +197,7 @@ fn cards_ui(ui: &mut Ui, annotations: &mut Vec<Annotation>, state: &mut Annotate
         && let Some(mut next) = state.style.new_annotation(tool)
     {
         card(ui, false, |ui| {
-            ui.label(format!("Next {}", tool.name().to_lowercase()));
+            ui.label(format!("接下來畫的{}", tool.name()));
             if options_ui(ui, &mut next, usize::MAX) {
                 state.style.remember(&next);
             }
@@ -163,7 +222,7 @@ fn cards_ui(ui: &mut Ui, annotations: &mut Vec<Annotation>, state: &mut Annotate
                 ui.add_enabled_ui(i + 1 < count, |ui| {
                     if ui
                         .add(small(crate::icons::CHEVRON_UP))
-                        .on_hover_text("Bring forward")
+                        .on_hover_text("往前一層")
                         .clicked()
                     {
                         swap = Some((i, i + 1));
@@ -172,7 +231,7 @@ fn cards_ui(ui: &mut Ui, annotations: &mut Vec<Annotation>, state: &mut Annotate
                 ui.add_enabled_ui(i > 0, |ui| {
                     if ui
                         .add(small(crate::icons::CHEVRON_DOWN))
-                        .on_hover_text("Send backward")
+                        .on_hover_text("往後一層")
                         .clicked()
                     {
                         swap = Some((i - 1, i));
@@ -186,7 +245,7 @@ fn cards_ui(ui: &mut Ui, annotations: &mut Vec<Annotation>, state: &mut Annotate
                 };
                 if ui
                     .add(small(eye))
-                    .on_hover_text(if a.hidden { "Show" } else { "Hide" })
+                    .on_hover_text(if a.hidden { "顯示" } else { "隱藏" })
                     .clicked()
                 {
                     state.toggle_hidden(a, i);
@@ -196,7 +255,7 @@ fn cards_ui(ui: &mut Ui, annotations: &mut Vec<Annotation>, state: &mut Annotate
                         egui::Button::new(egui::RichText::new(crate::icons::X).size(size * 1.5))
                             .frame(false),
                     )
-                    .on_hover_text("Remove")
+                    .on_hover_text("刪除")
                     .clicked()
                 {
                     remove = Some(i);
@@ -214,7 +273,7 @@ fn cards_ui(ui: &mut Ui, annotations: &mut Vec<Annotation>, state: &mut Annotate
                             .truncate()
                             .sense(egui::Sense::click()),
                     )
-                    .on_hover_text("Select")
+                    .on_hover_text("選取")
                     .clicked()
                 {
                     state.finish_typing(annotations);
@@ -325,25 +384,49 @@ fn card_fill(ui: &Ui) -> Color32 {
 fn options_ui(ui: &mut Ui, a: &mut Annotation, id: usize) -> bool {
     use crate::icons::{ARROWS_OUT, ARROWS_OUT_SIMPLE, PALETTE, PENCIL_SIMPLE_LINE};
     let before = a.clone();
+    if a.is_mosaic() {
+        slider_row(
+            ui,
+            format!("{PENCIL_SIMPLE_LINE} 筆刷粗細"),
+            &mut a.width,
+            2..=400,
+        );
+        slider_row(ui, format!("{PENCIL_SIMPLE_LINE} 格子大小"), &mut a.mosaic, 2..=100);
+        return *a != before;
+    }
     match &mut a.shape {
-        Shape::Arrow(_) | Shape::Line(_) | Shape::Ellipse(_) | Shape::Pen(_) => {
+        Shape::Arrow(_) | Shape::Line(_) | Shape::Pen(_) => {
             slider_row(
                 ui,
-                format!("{PENCIL_SIMPLE_LINE} Width"),
+                format!("{PENCIL_SIMPLE_LINE} 粗細"),
                 &mut a.width,
                 1..=100,
             );
         }
+        Shape::Ellipse(_) => {
+            filled_ui(ui, &mut a.filled, Icon::Circle, Icon::FilledCircle);
+            ui.add_enabled_ui(!a.filled, |ui| {
+                slider_row(
+                    ui,
+                    format!("{PENCIL_SIMPLE_LINE} 粗細"),
+                    &mut a.width,
+                    1..=100,
+                );
+            });
+        }
         Shape::Rect(_) => {
+            filled_ui(ui, &mut a.filled, Icon::Frame, Icon::Fill);
+            ui.add_enabled_ui(!a.filled, |ui| {
+                slider_row(
+                    ui,
+                    format!("{PENCIL_SIMPLE_LINE} 粗細"),
+                    &mut a.width,
+                    1..=100,
+                );
+            });
             slider_row(
                 ui,
-                format!("{PENCIL_SIMPLE_LINE} Width"),
-                &mut a.width,
-                1..=100,
-            );
-            slider_row(
-                ui,
-                format!("{ARROWS_OUT_SIMPLE} Radius"),
+                format!("{ARROWS_OUT_SIMPLE} 圓角"),
                 &mut a.radius,
                 0..=100,
             );
@@ -351,7 +434,7 @@ fn options_ui(ui: &mut Ui, a: &mut Annotation, id: usize) -> bool {
         Shape::Text(_) => {
             slider_row(
                 ui,
-                format!("{PENCIL_SIMPLE_LINE} Size"),
+                format!("{PENCIL_SIMPLE_LINE} 大小"),
                 &mut a.width,
                 4..=400,
             );
@@ -360,15 +443,15 @@ fn options_ui(ui: &mut Ui, a: &mut Annotation, id: usize) -> bool {
         Shape::Counter(number) => {
             // the next one gets its number when it is placed
             if id != usize::MAX {
-                slider_row(ui, format!("{} Number", crate::icons::LIST), number, 1..=99);
+                slider_row(ui, format!("{} 數字", crate::icons::LIST), number, 1..=99);
             }
             slider_row(
                 ui,
-                format!("{PENCIL_SIMPLE_LINE} Size"),
+                format!("{PENCIL_SIMPLE_LINE} 大小"),
                 &mut a.width,
                 8..=1000,
             );
-            color_row(ui, format!("{PALETTE} Number color"), &mut a.number_color);
+            color_row(ui, format!("{PALETTE} 數字顏色"), &mut a.number_color);
         }
         Shape::Stamp(stamp) => {
             // the tiles pick the next one
@@ -386,7 +469,7 @@ fn options_ui(ui: &mut Ui, a: &mut Annotation, id: usize) -> bool {
             }
             slider_row(
                 ui,
-                format!("{PENCIL_SIMPLE_LINE} Size"),
+                format!("{PENCIL_SIMPLE_LINE} 大小"),
                 &mut a.width,
                 8..=1000,
             );
@@ -394,8 +477,8 @@ fn options_ui(ui: &mut Ui, a: &mut Annotation, id: usize) -> bool {
         Shape::Redact { style, .. } => {
             ui.horizontal(|ui| {
                 for (way, icon, name) in [
-                    (Redaction::Pixelate, Icon::Pixelate, "Pixelate"),
-                    (Redaction::Fill, Icon::Fill, "Fill with the color"),
+                    (Redaction::Pixelate, Icon::Pixelate, "馬賽克"),
+                    (Redaction::Fill, Icon::Fill, "塗滿顏色"),
                 ] {
                     if icon_button(ui, *style == way, icon)
                         .on_hover_text(name)
@@ -408,18 +491,18 @@ fn options_ui(ui: &mut Ui, a: &mut Annotation, id: usize) -> bool {
             if *style == Redaction::Pixelate {
                 slider_row(
                     ui,
-                    format!("{PENCIL_SIMPLE_LINE} Blocks"),
+                    format!("{PENCIL_SIMPLE_LINE} 格子大小"),
                     &mut a.width,
                     2..=100,
                 );
             } else {
-                color_row(ui, format!("{PALETTE} Color"), &mut a.color);
+                color_row(ui, format!("{PALETTE} 顏色"), &mut a.color);
             }
             return *a != before;
         }
         Shape::Spotlight { oval, .. } => {
             ui.horizontal(|ui| {
-                let shapes = [(false, Icon::Frame, "Box"), (true, Icon::Circle, "Oval")];
+                let shapes = [(false, Icon::Frame, "方形"), (true, Icon::Circle, "橢圓")];
                 for (round, icon, name) in shapes {
                     if icon_button(ui, *oval == round, icon)
                         .on_hover_text(name)
@@ -432,7 +515,7 @@ fn options_ui(ui: &mut Ui, a: &mut Annotation, id: usize) -> bool {
             if !*oval {
                 slider_row(
                     ui,
-                    format!("{ARROWS_OUT_SIMPLE} Radius"),
+                    format!("{ARROWS_OUT_SIMPLE} 圓角"),
                     &mut a.radius,
                     0..=200,
                 );
@@ -440,25 +523,25 @@ fn options_ui(ui: &mut Ui, a: &mut Annotation, id: usize) -> bool {
             // how much the shade covers, its alpha in percent
             let percent = (a.color[3] as u32 * 100 + 127) / 255;
             let mut dim = percent;
-            slider_row(ui, format!("{PALETTE} Dim"), &mut dim, 0..=100);
+            slider_row(ui, format!("{PALETTE} 變暗"), &mut dim, 0..=100);
             if dim != percent {
                 a.color[3] = ((dim * 255 + 50) / 100).min(255) as u8;
             }
-            color_row(ui, format!("{PALETTE} Shade"), &mut a.color);
+            color_row(ui, format!("{PALETTE} 遮罩顏色"), &mut a.color);
             return *a != before;
         }
     }
     ui.separator();
-    slider_row(ui, format!("{ARROWS_OUT} Outline"), &mut a.outline, 0..=40);
-    color_row(ui, format!("{PALETTE} Color"), &mut a.color);
+    color_row(ui, format!("{PALETTE} 顏色"), &mut a.color);
+    slider_row(ui, format!("{ARROWS_OUT} 外框"), &mut a.outline, 0..=40);
     ui.add_enabled_ui(a.outline > 0, |ui| {
-        color_row(ui, format!("{PALETTE} Outline color"), &mut a.outline_color);
+        color_row(ui, format!("{PALETTE} 外框顏色"), &mut a.outline_color);
     });
-    slider_row(ui, format!("{ARROWS_OUT} Shadow"), &mut a.shadow, 0..=100);
+    slider_row(ui, format!("{ARROWS_OUT} 陰影"), &mut a.shadow, 0..=100);
     ui.add_enabled_ui(a.shadow > 0, |ui| {
         slider_row(
             ui,
-            format!("{ARROWS_OUT} Shadow size"),
+            format!("{ARROWS_OUT} 陰影大小"),
             &mut a.shadow_size,
             0..=100,
         );
@@ -507,7 +590,7 @@ fn font_ui(ui: &mut Ui, font: &mut Font, id: usize) {
             family.to_string()
         }
     };
-    ui.label("Font");
+    ui.label("字型");
     egui::ComboBox::from_id_salt(("annotation font", id))
         .selected_text(shown(&font.family))
         .width(ui.available_width())
@@ -527,7 +610,7 @@ fn font_ui(ui: &mut Ui, font: &mut Font, id: usize) {
         .find(|(family, _)| *family == shown(&font.family))
         .map(|(_, weights)| weights.clone())
         .unwrap_or_else(|| vec![400]);
-    ui.label("Weight");
+    ui.label("粗細");
     egui::ComboBox::from_id_salt(("annotation weight", id))
         .selected_text(weight_name(font.weight))
         .width(ui.available_width())
@@ -540,17 +623,32 @@ fn font_ui(ui: &mut Ui, font: &mut Font, id: usize) {
 
 fn weight_name(weight: u16) -> String {
     match weight {
-        100 => "Thin".into(),
-        200 => "Extra light".into(),
-        300 => "Light".into(),
-        400 => "Regular".into(),
-        500 => "Medium".into(),
-        600 => "Semibold".into(),
-        700 => "Bold".into(),
-        800 => "Extra bold".into(),
-        900 => "Black".into(),
+        100 => "極細".into(),
+        200 => "特細".into(),
+        300 => "細".into(),
+        400 => "標準".into(),
+        500 => "中等".into(),
+        600 => "半粗".into(),
+        700 => "粗".into(),
+        800 => "特粗".into(),
+        900 => "極粗".into(),
         other => other.to_string(),
     }
+}
+
+/// 方框、圓框的空心／實心
+fn filled_ui(ui: &mut Ui, filled: &mut bool, hollow_icon: Icon, solid_icon: Icon) {
+    ui.horizontal(|ui| {
+        for (solid, icon, name) in [(false, hollow_icon, "空心"), (true, solid_icon, "實心")] {
+            if icon_button(ui, *filled == solid, icon)
+                .on_hover_text(name)
+                .clicked()
+            {
+                *filled = solid;
+            }
+            ui.label(name);
+        }
+    });
 }
 
 fn icon_button(ui: &mut Ui, on: bool, icon: Icon) -> egui::Response {

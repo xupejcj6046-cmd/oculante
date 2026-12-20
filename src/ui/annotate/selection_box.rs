@@ -46,10 +46,10 @@ impl Action {
 
     fn hint(self) -> &'static str {
         match self {
-            Action::TurnLeft => "Rotate 90° counter-clockwise",
-            Action::TurnRight => "Rotate 90° clockwise",
-            Action::FlipHorizontally => "Flip horizontally",
-            Action::FlipVertically => "Flip vertically",
+            Action::TurnLeft => "往左轉 90 度",
+            Action::TurnRight => "往右轉 90 度",
+            Action::FlipHorizontally => "左右翻轉",
+            Action::FlipVertically => "上下翻轉",
         }
     }
 }
@@ -69,8 +69,8 @@ impl Target {
     pub(super) fn hint(self) -> &'static str {
         match self {
             Target::Button(action) => action.hint(),
-            Target::Handle(_) => "Resize, Shift keeps the proportions",
-            Target::Rotate(_) => "Rotate, Shift snaps to 15°",
+            Target::Handle(_) => "拖曳改大小，按住 Shift 保持比例",
+            Target::Rotate(_) => "拖曳旋轉，按住 Shift 每 15 度一格",
         }
     }
 

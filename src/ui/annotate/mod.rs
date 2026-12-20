@@ -14,7 +14,7 @@ mod typing;
 pub(crate) use canvas::canvas_ui;
 use history::History;
 use menu::menu_ui;
-pub(crate) use panel::{panel_ui, select_button};
+pub(crate) use panel::{panel_ui, select_button, simple_panel_ui};
 use selection_box::*;
 use style::Style;
 use tools::{Icon, Tool, paint_icon};

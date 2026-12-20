@@ -76,7 +76,57 @@ pub(super) fn area(a: &Annotation, t: Transform, size: (u32, u32)) -> Option<Rec
     } else {
         2.
     };
-    in_pixels(extent(a, t, a.reach(t) + a.shadow_reach())?, smooth, size)
+    let area = in_pixels(extent(a, t, a.reach(t) + a.shadow_reach())?, smooth, size)?;
+    if a.is_mosaic() {
+        return Some(on_block_grid(area, mosaic_block(a, t), size));
+    }
+    Some(area)
+}
+
+/// 塗抹馬賽克的格子在編輯後的圖上多大
+fn mosaic_block(a: &Annotation, t: Transform) -> u32 {
+    ((a.mosaic as f32 * scale_of(t)).round() as u32).max(2)
+}
+
+/// 範圍往外對齊到整張圖的格子：同一張圖上塗好幾筆，格子也排在同一個位置
+fn on_block_grid(area: Rect, block: u32, size: (u32, u32)) -> Rect {
+    let left = area.x / block * block;
+    let top = area.y / block * block;
+    let right = (area.x + area.width).div_ceil(block) * block;
+    let bottom = (area.y + area.height).div_ceil(block) * block;
+    let (right, bottom) = (right.min(size.0), bottom.min(size.1));
+    Rect {
+        x: left,
+        y: top,
+        width: right - left,
+        height: bottom - top,
+    }
+}
+
+/// 畫筆塗過哪些像素，一列一列。範圍是 `area`。
+fn brushed(a: &Annotation, points: &[[i32; 2]], t: Transform, area: Rect) -> Option<Vec<bool>> {
+    let mut mask = tiny_skia::Mask::new(area.width, area.height)?;
+    let t = t.post_translate(-(area.x as f32), -(area.y as f32));
+    let width = a.line_width() * scale_of(t);
+    let path = match points {
+        [only] => {
+            let mut p = Point::from_xy(only[0] as f32, only[1] as f32);
+            t.map_point(&mut p);
+            PathBuilder::from_circle(p.x, p.y, width / 2.)?
+        }
+        _ => {
+            let line = polyline(points)?.transform(t)?;
+            let stroke = tiny_skia::Stroke {
+                width,
+                line_cap: LineCap::Round,
+                line_join: LineJoin::Round,
+                ..Default::default()
+            };
+            line.stroke(&stroke, 1.)?
+        }
+    };
+    mask.fill_path(&path, FillRule::Winding, false, Transform::identity());
+    Some(mask.data().iter().map(|covered| *covered > 0).collect())
 }
 
 /// Of a spotlight, its spot and its smooth edge: when only the spot moves, turns or changes size,
@@ -113,6 +163,30 @@ pub(super) fn draw<P: Pixel<Subpixel = u8>>(
     t: Transform,
     area: Rect,
 ) {
+    // 塗抹馬賽克：塗過的格子整格打碼，格子對齊整張圖
+    if let Shape::Pen(points) = &a.shape
+        && a.is_mosaic()
+    {
+        let Some(inside) = brushed(a, points, t, area) else {
+            return;
+        };
+        let block = mosaic_block(a, t);
+        // 一格裡只要有一點塗到，整格都打碼，邊緣才不會露出原圖
+        let columns = area.width.div_ceil(block) as usize;
+        let rows = area.height.div_ceil(block) as usize;
+        let mut cells = vec![false; columns * rows];
+        for y in 0..area.height {
+            for x in 0..area.width {
+                if inside[(y * area.width + x) as usize] {
+                    cells[(y / block) as usize * columns + (x / block) as usize] = true;
+                }
+            }
+        }
+        pixelate(img, area, block, |x, y| {
+            cells[((y - area.y) / block) as usize * columns + ((x - area.x) / block) as usize]
+        });
+        return;
+    }
     if let Shape::Redact { style, size } = &a.shape {
         let inside = redacted(*size, t, area);
         let hides = |x: u32, y: u32| {
@@ -245,6 +319,11 @@ fn trace(layer: &mut Pixmap, a: &Annotation, t: Transform, outline: bool) {
             }
         }
         Shape::Line(to) => line(polyline(&[[0, 0], *to]), &wide),
+        Shape::Rect(size) if a.filled => {
+            if let Some(frame) = box_path(*size, a.radius as f32, t) {
+                fill_shown(layer, &frame, &paint, outline * scale);
+            }
+        }
         Shape::Rect(size) => {
             if let Some(frame) = box_path(*size, a.radius as f32, t) {
                 let stroke = tiny_skia::Stroke {
@@ -252,6 +331,14 @@ fn trace(layer: &mut Pixmap, a: &Annotation, t: Transform, outline: bool) {
                     ..wide
                 };
                 layer.stroke_path(&frame, &paint, &stroke, Transform::identity(), None);
+            }
+        }
+        Shape::Ellipse(size) if a.filled => {
+            if let Some(oval) = tiny_skia::Rect::from_xywh(0., 0., size[0] as f32, size[1] as f32)
+                .and_then(PathBuilder::from_oval)
+                .and_then(|oval| oval.transform(t))
+            {
+                fill_shown(layer, &oval, &paint, outline * scale);
             }
         }
         Shape::Ellipse(size) => line(
@@ -298,6 +385,19 @@ fn trace(layer: &mut Pixmap, a: &Annotation, t: Transform, outline: bool) {
         // spotlights dim all together, see `dim`
         Shape::Redact { .. } | Shape::Spotlight { .. } => {}
     }
+}
+
+/// 實心的方框、圓框：塗滿已經放到編輯後圖上的形狀，畫外框時再往外描 `outline` 寬
+fn fill_shown(layer: &mut Pixmap, path: &Path, paint: &Paint, outline: f32) {
+    if outline > 0. {
+        let around = tiny_skia::Stroke {
+            width: outline * 2.,
+            line_join: LineJoin::Round,
+            ..Default::default()
+        };
+        layer.stroke_path(path, paint, &around, Transform::identity(), None);
+    }
+    layer.fill_path(path, paint, FillRule::Winding, Transform::identity(), None);
 }
 
 /// Puts an annotation drawn opaque in `layer` together with its outline, also drawn opaque, and

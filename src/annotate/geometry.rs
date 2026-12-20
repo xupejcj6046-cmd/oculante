@@ -63,6 +63,11 @@ impl Mapping {
                         size = (size.1, size.0);
                     }
                 }
+                ImageOperation::Straighten(angle) if *angle != 0 => {
+                    let degrees = *angle as f32 / crate::adjust::STRAIGHTEN_SCALE;
+                    steps.push(Step::Affine(crate::adjust::straighten_transform(size, degrees)));
+                    size = crate::adjust::straighten_size(size, degrees);
+                }
                 ImageOperation::Flip(vertical) => {
                     steps.push(Step::Affine(if *vertical {
                         Transform::from_row(1., 0., 0., -1., 0., h)
@@ -312,7 +317,8 @@ fn touches_shown(a: &Annotation, q: Point, axes: [f32; 2], scale: f32, slack: f3
             let r = (a.radius as f32 * scale).min(w / 2.).min(h / 2.);
             if r <= 0. {
                 let inside = |by: f32| q.x >= -by && q.y >= -by && q.x <= w + by && q.y <= h + by;
-                return inside(near) && !inside(-near);
+                // 實心的整塊都點得到
+                return inside(near) && (a.filled || !inside(-near));
             }
             // from the line of a box with round corners, inside or outside
             let (dx, dy) = (
@@ -320,14 +326,16 @@ fn touches_shown(a: &Annotation, q: Point, axes: [f32; 2], scale: f32, slack: f3
                 (q.y - h / 2.).abs() - (h / 2. - r),
             );
             let from_line = dx.max(0.).hypot(dy.max(0.)) + dx.max(dy).min(0.) - r;
-            from_line.abs() <= near
+            from_line.abs() <= near || (a.filled && from_line <= 0.)
         }
         Shape::Ellipse(size) => {
             let (rx, ry) = (size[0] as f32 * axes[0] / 2., size[1] as f32 * axes[1] / 2.);
             if rx.min(ry) <= 0. {
                 return to_line([0, 0], *size) <= near;
             }
-            ellipse_distance(rx, ry, q.x - rx, q.y - ry) <= near
+            let (dx, dy) = (q.x - rx, q.y - ry);
+            let inside = (dx / rx).powi(2) + (dy / ry).powi(2) <= 1.;
+            ellipse_distance(rx, ry, dx, dy) <= near || (a.filled && inside)
         }
         Shape::Pen(points) => match points.as_slice() {
             [only] => to_line(*only, *only) <= near,

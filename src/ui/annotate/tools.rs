@@ -16,11 +16,13 @@ pub enum Tool {
     Spotlight,
     Counter,
     Stamp(Stamp),
+    /// 用塗的馬賽克
+    Mosaic,
 }
 
 impl Tool {
     /// Those that draw, a tile each
-    pub(super) const ALL: [Tool; 9] = [
+    pub(super) const ALL: [Tool; 10] = [
         Tool::Arrow,
         Tool::Frame,
         Tool::Circle,
@@ -30,20 +32,32 @@ impl Tool {
         Tool::Redact,
         Tool::Spotlight,
         Tool::Counter,
+        Tool::Mosaic,
+    ];
+
+    /// 簡單編輯面板放的工具，照阿梓相簿
+    pub(crate) const SIMPLE: [Tool; 6] = [
+        Tool::Line,
+        Tool::Arrow,
+        Tool::Frame,
+        Tool::Circle,
+        Tool::Text,
+        Tool::Mosaic,
     ];
 
     pub(super) fn name(self) -> &'static str {
         match self {
-            Tool::Select => "Select",
-            Tool::Arrow => "Arrow",
-            Tool::Line => "Line",
-            Tool::Frame => "Frame",
-            Tool::Circle => "Circle",
-            Tool::Text => "Text",
-            Tool::Pen => "Pen",
-            Tool::Redact => "Redact",
-            Tool::Spotlight => "Spotlight",
-            Tool::Counter => "Counter",
+            Tool::Select => "選取",
+            Tool::Arrow => "箭頭",
+            Tool::Line => "直線",
+            Tool::Frame => "方框",
+            Tool::Circle => "圓框",
+            Tool::Text => "文字",
+            Tool::Pen => "畫筆",
+            Tool::Redact => "遮蔽",
+            Tool::Spotlight => "聚光",
+            Tool::Counter => "編號",
+            Tool::Mosaic => "馬賽克",
             Tool::Stamp(stamp) => stamp.name(),
         }
     }
@@ -51,25 +65,20 @@ impl Tool {
     pub(super) fn hint(self) -> &'static str {
         match self {
             Tool::Select if cfg!(target_os = "macos") => {
-                "Click what to change, drag a box over what to select, Cmd+A selects everything"
+                "點一下要改的東西，拖一個框選取框裡的，Cmd+A 全選"
             }
-            Tool::Select => {
-                "Click what to change, drag a box over what to select, Ctrl+A selects everything"
-            }
-            Tool::Arrow => {
-                "Drag from where the arrow starts to what it points at, with Shift in steps of 15°"
-            }
-            Tool::Line => "Drag a straight line, with Shift in steps of 15°",
-            Tool::Frame => "Drag a frame around something, with Shift a square",
-            Tool::Circle => "Drag a circle around something, with Shift a round one",
-            Tool::Text => "Click where the text goes, click a text to change it",
-            Tool::Pen => "Draw freely",
-            Tool::Redact => "Drag over what nobody should see",
-            Tool::Spotlight => "Drag over what to show, the rest is dimmed, with Shift a square",
-            Tool::Counter => "Click where the next number goes or drag how large",
-            Tool::Stamp(_) => {
-                "Click where it goes or drag how large, right-click for another symbol"
-            }
+            Tool::Select => "點一下要改的東西，拖一個框選取框裡的，Ctrl+A 全選",
+            Tool::Arrow => "從箭頭的尾巴拖到要指的地方，按住 Shift 每 15 度一格",
+            Tool::Line => "拖出一條直線，按住 Shift 每 15 度一格",
+            Tool::Frame => "拖出一個方框，按住 Shift 是正方形",
+            Tool::Circle => "拖出一個圓框，按住 Shift 是正圓",
+            Tool::Text => "點一下要放字的地方，點已經有的字可以改",
+            Tool::Pen => "隨手畫",
+            Tool::Redact => "拖一個框蓋住不想給人看的地方",
+            Tool::Spotlight => "框出要看的地方，其他變暗，按住 Shift 是正方形",
+            Tool::Counter => "點一下放下一個編號，拖曳決定大小",
+            Tool::Mosaic => "用滑鼠塗過要打碼的地方",
+            Tool::Stamp(_) => "點一下放圖示，拖曳決定大小，按右鍵換別的圖示",
         }
     }
 
@@ -85,6 +94,7 @@ impl Tool {
             Tool::Redact => Icon::Pixelate,
             Tool::Spotlight => Icon::Spotlight,
             Tool::Counter => Icon::Counter,
+            Tool::Mosaic => Icon::Mosaic,
             Tool::Stamp(stamp) => Icon::Stamp(stamp),
         }
     }
@@ -105,6 +115,10 @@ pub(super) enum Icon {
     Spotlight,
     Counter,
     Stamp(Stamp),
+    /// 塗抹馬賽克：斜斜一條格子
+    Mosaic,
+    /// 實心的圓
+    FilledCircle,
 }
 
 /// Draws an icon in the middle of `rect`, in lines as thick as those of the icon
@@ -190,6 +204,25 @@ pub(super) fn paint_icon(
         }
         Icon::Fill => {
             painter.rect_filled(square, 1., color);
+        }
+        Icon::FilledCircle => {
+            painter.circle_filled(at(8., 8.), 6.6 * scale, color);
+        }
+        Icon::Mosaic => {
+            // 從左下往右上一條格子，像塗過一筆
+            for (column, row) in [(0, 2), (1, 2), (1, 1), (2, 1), (2, 0), (3, 0)] {
+                let shade = if (row + column) % 2 == 0 {
+                    color
+                } else {
+                    opacity(color, Opacity::Light)
+                };
+                let min = at(1. + column as f32 * 3.5, 3. + row as f32 * 3.5);
+                painter.rect_filled(
+                    egui::Rect::from_min_size(min, egui::vec2(3.5, 3.5) * scale),
+                    0.,
+                    shade,
+                );
+            }
         }
         Icon::Counter => {
             painter.circle_stroke(at(8., 8.), 5.8 * scale, stroke);

@@ -575,7 +575,8 @@ fn press(
         });
         return;
     }
-    let under = canvas.hit(annotations, p);
+    // 塗馬賽克時一直塗，壓到已經塗過的也不會變成搬動它
+    let under = canvas.hit(annotations, p).filter(|_| tool != Tool::Mosaic);
     let text_under = under.filter(|i| is_text(&annotations[*i]));
     // anywhere in the box around what is selected it is moved, Shift selects more with a box as
     // besides it
@@ -848,7 +849,9 @@ fn point(
         return;
     }
     let tool = canvas.tool;
-    let pointed = canvas.hit(annotations, p).filter(|_| state.drag.is_none());
+    let pointed = canvas
+        .hit(annotations, p)
+        .filter(|_| state.drag.is_none() && tool != Tool::Mosaic);
     let inside = tool == Tool::Select
         && !canvas.shift
         && state.drag.is_none()
@@ -889,6 +892,10 @@ fn release(
                     Shape::Stamp(_) => state.style.stamp_size = a.width,
                     Shape::Counter(_) => state.style.counter_size = a.width,
                     _ => {}
+                }
+                // 塗完一筆不選取，才能接著塗，不會抓到選取框
+                if a.is_mosaic() {
+                    state.selected.clear();
                 }
             }
         }
