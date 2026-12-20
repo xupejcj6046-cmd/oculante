@@ -1478,6 +1478,22 @@ impl ImageOperation {
                             *dyn_img = dyn_img.resize_exact(dimensions.0, dimensions.1, filter);
                         }
                     }
+                    // 拉直會改變圖的大小，標註和存檔大小都照拉直後算，每種格式都要做
+                    Self::Straighten(angle) if *angle != 0 => {
+                        let degrees = *angle as f32 / crate::adjust::STRAIGHTEN_SCALE;
+                        use crate::adjust::straighten;
+                        match dyn_img {
+                            DynamicImage::ImageLuma8(p) => straighten(p, degrees),
+                            DynamicImage::ImageLumaA8(p) => straighten(p, degrees),
+                            DynamicImage::ImageLuma16(p) => straighten(p, degrees),
+                            DynamicImage::ImageLumaA16(p) => straighten(p, degrees),
+                            DynamicImage::ImageRgb16(p) => straighten(p, degrees),
+                            DynamicImage::ImageRgba16(p) => straighten(p, degrees),
+                            DynamicImage::ImageRgb32F(p) => straighten(p, degrees),
+                            DynamicImage::ImageRgba32F(p) => straighten(p, degrees),
+                            _ => bail!("This color type is unsupported: {:?}", dyn_img.color()),
+                        }
+                    }
                     _ => {
                         bail!("This color type is unsupported: {:?}", dyn_img.color())
                     }

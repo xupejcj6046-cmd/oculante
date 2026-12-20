@@ -38,37 +38,63 @@ pub(super) fn straighten_section(
     image_changed: &mut bool,
 ) {
     section(ui, "拉直");
+    let original = state
+        .current_image
+        .as_ref()
+        .map(|img| (img.width(), img.height()))
+        .unwrap_or_default();
     let stack = &mut state.edit_state.image_op_stack;
+    // 梯形校正的四個角是照拉直前的圖記的，拉直一改就對不上了
+    let locked = stack
+        .iter()
+        .any(|item| matches!(item.operation, ImageOperation::CropPerspective { .. }));
     let mut degrees = straighten_degrees(stack);
-    let r = ui.add(
-        Slider::new(&mut degrees, -STRAIGHTEN_MAX..=STRAIGHTEN_MAX)
-            .step_by(0.1)
-            .fixed_decimals(1)
-            .suffix("°")
-            .text("角度"),
-    );
-    if r.changed() {
+    let mut wanted = None;
+    let r = ui
+        .add_enabled_ui(!locked, |ui| {
+            let r = ui.add(
+                Slider::new(&mut degrees, -STRAIGHTEN_MAX..=STRAIGHTEN_MAX)
+                    .step_by(0.1)
+                    .fixed_decimals(1)
+                    .suffix("°")
+                    .text("角度"),
+            );
+            if r.changed() {
+                wanted = Some(degrees);
+            }
+            ui.horizontal(|ui| {
+                for step in [-1., -0.1, 0.1, 1.] {
+                    if ui.small_button(format!("{step:+}°")).clicked() {
+                        wanted = Some(degrees + step);
+                    }
+                }
+                if ui
+                    .add_enabled(degrees != 0., Button::new("歸零").small())
+                    .clicked()
+                {
+                    wanted = Some(0.);
+                }
+            });
+            r
+        })
+        .inner;
+    if let Some(degrees) = wanted {
+        // 拉直會改變大小，調大小照原本的百分比
+        let percent = resize_percent(stack, original);
         set_straighten(stack, degrees);
+        if percent != 100 {
+            set_resize_percent(stack, original, percent);
+        }
         *image_changed = true;
     }
     // 拖的時候圖上畫格線，對著水平線、牆角拉
     state.edit_state.simple.show_grid = r.dragged() || r.has_focus();
-    ui.horizontal(|ui| {
-        for step in [-1., -0.1, 0.1, 1.] {
-            if ui.small_button(format!("{step:+}°")).clicked() {
-                set_straighten(stack, degrees + step);
-                *image_changed = true;
-            }
-        }
-        if ui
-            .add_enabled(degrees != 0., Button::new("歸零").small())
-            .clicked()
-        {
-            set_straighten(stack, 0.);
-            *image_changed = true;
-        }
-    });
-    ui.label(RichText::new("往右是順時針轉；轉過後四周的黑角會自動裁掉，比例不變。").small());
+    let hint = if locked {
+        "已經做了梯形校正：要拉直請先按下面的「取消梯形校正」，拉直後再校正。"
+    } else {
+        "往右是順時針轉；轉過後四周的黑角會自動裁掉，比例不變。"
+    };
+    ui.label(RichText::new(hint).small());
 }
 
 /// 拉直時畫在圖上的格線
@@ -124,10 +150,17 @@ pub(super) fn perspective_section(
                 *image_changed = true;
             }
             if has && ui.button("取消梯形校正").clicked() {
-                state
-                    .edit_state
-                    .image_op_stack
-                    .retain(|item| !matches!(item.operation, ImageOperation::CropPerspective { .. }));
+                let original = state
+                    .current_image
+                    .as_ref()
+                    .map(|img| (img.width(), img.height()))
+                    .unwrap_or_default();
+                let stack = &mut state.edit_state.image_op_stack;
+                let percent = resize_percent(stack, original);
+                stack.retain(|item| !matches!(item.operation, ImageOperation::CropPerspective { .. }));
+                if percent != 100 {
+                    set_resize_percent(stack, original, percent);
+                }
                 *image_changed = true;
             }
         });
@@ -197,6 +230,11 @@ pub fn start_perspective(state: &mut OculanteState) {
 pub fn finish_perspective(state: &mut OculanteState, apply: bool) {
     // 拉的時候畫面上就是要校正的那張圖
     let dims = state.image_geometry.dimensions;
+    let original = state
+        .current_image
+        .as_ref()
+        .map(|img| (img.width(), img.height()))
+        .unwrap_or_default();
     let edit = &mut state.edit_state;
     resume(edit);
     let corners = edit.simple.perspective.take();
@@ -210,9 +248,14 @@ pub fn finish_perspective(state: &mut OculanteState, apply: bool) {
         return;
     };
     let stack = &mut edit.image_op_stack;
+    // 調大小照原本的百分比
+    let percent = resize_percent(stack, original);
     stack.retain(|item| !matches!(item.operation, ImageOperation::CropPerspective { .. }));
     if let Some(op) = perspective_op(corners, dims) {
         insert_ordered(stack, op);
+    }
+    if percent != 100 {
+        set_resize_percent(stack, original, percent);
     }
 }
 
@@ -266,6 +309,27 @@ pub(super) fn map_perspective(stack: &mut [ImgOpItem], mirror: bool, turn: u8) {
     }
 }
 
+/// 拉四個角到一半時圖轉向、翻轉，正在拉的四個角也跟著走，再排回左上、右上、右下、左下
+pub(super) fn map_corners(simple: &mut SimpleEdit, mirror: bool, turn: u8) {
+    let Some(corners) = &mut simple.perspective else {
+        return;
+    };
+    let mut pts = *corners;
+    if mirror {
+        pts = pts.map(|p| pos2(1. - p.x, p.y));
+    }
+    for _ in 0..turn % 4 {
+        pts = pts.map(|p| pos2(1. - p.y, p.x));
+    }
+    let mut sorted = pts;
+    sorted.sort_by(|a, b| a.y.total_cmp(&b.y));
+    let (top, bottom) = sorted.split_at_mut(2);
+    top.sort_by(|a, b| a.x.total_cmp(&b.x));
+    bottom.sort_by(|a, b| a.x.total_cmp(&b.x));
+    *corners = [top[0], top[1], bottom[1], bottom[0]];
+    simple.perspective_drag = None;
+}
+
 /// 圖上的四個角：拖圓點移動，框外變暗
 pub(super) fn perspective_canvas(
     ctx: &egui::Context,
@@ -294,6 +358,10 @@ pub(super) fn perspective_canvas(
         )
     });
     *block_panning = !middle;
+    // 在視窗外放開也算放開
+    if !down {
+        simple.perspective_drag = None;
+    }
     if let Some(pos) = hover {
         let near = corners
             .iter()
@@ -304,9 +372,6 @@ pub(super) fn perspective_canvas(
             .map(|(i, _)| i);
         if pressed && !pointer_over_ui {
             simple.perspective_drag = near;
-        }
-        if !down {
-            simple.perspective_drag = None;
         }
         if let Some(i) = simple.perspective_drag {
             let p = to_image(pos);
@@ -486,5 +551,58 @@ mod tests {
         map_perspective(&mut stack, true, 0);
         map_perspective(&mut stack, true, 0);
         assert_eq!(stack[0].operation, op);
+    }
+
+    /// 拉四個角到一半時轉向、翻轉，畫面上的四個角跟著圖走，最後套用的跟先套用再轉一樣
+    #[test]
+    fn corners_being_dragged_turn_with_the_image() {
+        let corners = [
+            pos2(0.1, 0.2),
+            pos2(0.9, 0.1),
+            pos2(1.0, 1.0),
+            pos2(0.0, 0.9),
+        ];
+        let dims = (200, 100);
+        let mut simple = SimpleEdit {
+            perspective: Some(corners),
+            perspective_drag: Some(2),
+            ..Default::default()
+        };
+        map_corners(&mut simple, false, 1);
+        assert_eq!(simple.perspective_drag, None);
+        // 拉好再轉，跟轉了再拉好，得到同一個梯形校正
+        let mut applied = vec![ImgOpItem::new(perspective_op(corners, dims).unwrap())];
+        map_perspective(&mut applied, false, 1);
+        let turned = perspective_op(simple.perspective.unwrap(), (100, 200)).unwrap();
+        assert_eq!(applied[0].operation, turned);
+        // 左右翻也一樣
+        let mut simple = SimpleEdit {
+            perspective: Some(corners),
+            ..Default::default()
+        };
+        map_corners(&mut simple, true, 0);
+        let mut applied = vec![ImgOpItem::new(perspective_op(corners, dims).unwrap())];
+        map_perspective(&mut applied, true, 0);
+        assert_eq!(
+            applied[0].operation,
+            perspective_op(simple.perspective.unwrap(), dims).unwrap()
+        );
+    }
+
+    /// 先拉暗角再裁切、拉直：裁切和拉直排到暗角前面，暗角才以裁好的圖為中心
+    #[test]
+    fn effects_stay_after_the_geometry() {
+        let mut stack = vec![ImgOpItem::new(ImageOperation::Vignette(60))];
+        set_straighten(&mut stack, 5.);
+        super::super::insert_ordered(&mut stack, ImageOperation::Crop([100, 0, 0, 0]));
+        let ops: Vec<_> = stack.iter().map(|i| i.operation.clone()).collect();
+        assert_eq!(
+            ops,
+            [
+                ImageOperation::Straighten(500),
+                ImageOperation::Crop([100, 0, 0, 0]),
+                ImageOperation::Vignette(60),
+            ]
+        );
     }
 }

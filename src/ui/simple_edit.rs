@@ -109,6 +109,11 @@ impl std::fmt::Debug for Previews {
 }
 
 impl SimpleEdit {
+    /// 原圖備份被清掉了，下次畫面重查有沒有備份
+    pub fn forget_backup(&mut self) {
+        self.backup = None;
+    }
+
     /// 拉框或拉四個角到一半：有運算暫時關著，不能存檔、不能換頁
     pub fn busy(&self) -> bool {
         self.cropping || self.perspective.is_some()
@@ -154,7 +159,8 @@ pub fn cancel_modes(state: &mut OculanteState) {
 fn order_key(op: &ImageOperation) -> Option<u8> {
     match op {
         ImageOperation::Rotate(_) => Some(0),
-        ImageOperation::Flip(false) => Some(1),
+        // 進階面板做的上下翻（Flip(true)）也排在這裡
+        ImageOperation::Flip(_) => Some(1),
         ImageOperation::Straighten(_) => Some(2),
         ImageOperation::CropPerspective { .. } => Some(3),
         ImageOperation::Crop(_) => Some(4),
@@ -163,14 +169,15 @@ fn order_key(op: &ImageOperation) -> Option<u8> {
     }
 }
 
-/// 放進堆疊，排在順序比它後面的第一個運算前面
+/// 放進堆疊，排在順序比它後面的第一個運算前面。暗角、銳利度這些效果沒有順序，
+/// 一律排在轉向、拉直、裁切後面，暗角才會以裁好的圖為中心。
 fn insert_ordered(stack: &mut Vec<ImgOpItem>, op: ImageOperation) {
     let key = order_key(&op);
     let index = key
         .and_then(|k| {
             stack
                 .iter()
-                .position(|item| order_key(&item.operation).is_some_and(|other| other > k))
+                .position(|item| order_key(&item.operation).is_none_or(|other| other > k))
         })
         .unwrap_or(stack.len());
     stack.insert(index, ImgOpItem::new(op));
@@ -273,6 +280,7 @@ pub fn rotate(stack: &mut Vec<ImgOpItem>, simple: &mut SimpleEdit, clockwise: bo
     set_rotation(stack, rotation(stack) + delta);
     map_crop(stack, simple, if clockwise { margins_cw } else { margins_ccw });
     geometry::map_perspective(stack, false, if clockwise { 1 } else { 3 });
+    geometry::map_corners(simple, false, if clockwise { 1 } else { 3 });
     swap_resize(stack);
     simple.changed = true;
 }
@@ -288,10 +296,12 @@ pub fn flip(stack: &mut Vec<ImgOpItem>, simple: &mut SimpleEdit, horizontal: boo
     if horizontal {
         map_crop(stack, simple, margins_flip_h);
         geometry::map_perspective(stack, true, 0);
+        geometry::map_corners(simple, true, 0);
     } else {
         set_rotation(stack, rotation(stack) + 180);
         map_crop(stack, simple, margins_flip_v);
         geometry::map_perspective(stack, true, 2);
+        geometry::map_corners(simple, true, 2);
     }
     simple.changed = true;
 }
@@ -646,6 +656,7 @@ pub fn save_edited(
         && is_jpeg(dest)
     {
         let time = modified_time(source);
+        crate::originals::keep_before_overwrite(dest)?;
         crate::image_editing::lossless_jpeg_save(source, dest, plan)?;
         restore_modified_time(dest, time);
         _ = thumbnails::generate(dest);
@@ -1052,7 +1063,13 @@ fn save_section(ui: &mut Ui, state: &mut OculanteState, ctx: &egui::Context) {
             match result {
                 Ok(mut message) => {
                     if copy {
-                        match crate::utils::clipboard_set_image(&state.edit_state.result_pixel_op) {
+                        // JPEG 無損存檔的裁切會對齊 8 或 16 像素，存出來的可能比預覽小一點：
+                        // 複製真的存下去的那張
+                        let saved = plan
+                            .as_ref()
+                            .and_then(|_| image::open(&p).ok());
+                        let image = saved.as_ref().unwrap_or(&state.edit_state.result_pixel_op);
+                        match crate::utils::clipboard_set_image(image) {
                             Ok(()) => message.push_str("，也複製到剪貼簿了"),
                             Err(e) => message.push_str(&format!("，但沒能複製到剪貼簿：{e}")),
                         }

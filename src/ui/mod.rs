@@ -767,6 +767,8 @@ fn save_with_encoding(
     if image.width() == 0 || image.height() == 0 {
         anyhow::bail!("沒有可以存的圖");
     }
+    // 要蓋掉已經有的檔案（存檔、另存新檔選到已有的檔）：先留原圖，留不了就不存
+    crate::originals::keep_before_overwrite(path)?;
     let encoding_options = FileEncoder::matching_variant(path, encoders);
     // read before saving, the source may be the file that is overwritten
     let exif = source.and_then(raw_exif);

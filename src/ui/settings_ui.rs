@@ -233,7 +233,7 @@ pub fn settings_ui(ctx: &Context, state: &mut OculanteState) {
 
 
                                     configuration_item_ui("原圖備份", "簡單編輯「存檔」覆蓋前留的原圖，可以在編輯面板「復原成原圖」。清掉後就不能復原了。", |ui| {
-                                        originals_ui(ui);
+                                        originals_ui(ui, state);
                                     }, ui);
 
                                     configuration_item_ui("前往 GitHub 專案頁", "看原始碼、許願新功能或回報問題（這是本機改版，問題請先確認官方版也有）。", |ui| {
@@ -462,7 +462,7 @@ pub fn settings_ui(ctx: &Context, state: &mut OculanteState) {
 }
 
 /// 原圖備份占多少空間、開資料夾、全部清掉（按兩次才清）
-fn originals_ui(ui: &mut Ui) {
+fn originals_ui(ui: &mut Ui, state: &mut OculanteState) {
     let Some(dir) = crate::originals::store_dir() else {
         ui.label("找不到放原圖的資料夾");
         return;
@@ -498,9 +498,11 @@ fn originals_ui(ui: &mut Ui) {
             if ui.add_enabled(usage.0 > 0, egui::Button::new(text)).clicked() {
                 if confirming {
                     match crate::originals::clear(&dir) {
-                        Ok(n) => log::info!("清掉 {n} 張原圖備份"),
-                        Err(e) => log::warn!("原圖備份沒清乾淨：{e:#}"),
+                        Ok(n) => state.send_message_info(&format!("清掉 {n} 張原圖備份")),
+                        Err(e) => state.send_message_err(&format!("原圖備份沒清乾淨：{e:#}")),
                     }
+                    // 編輯面板記著的「有沒有備份」要重查
+                    state.edit_state.simple.forget_backup();
                     ui.data_mut(|d| {
                         d.remove_temp::<(f64, usize, u64)>(usage_id);
                         d.insert_temp(confirm_id, false);

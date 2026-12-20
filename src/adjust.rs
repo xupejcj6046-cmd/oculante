@@ -95,9 +95,10 @@ pub fn straighten_transform(dims: (u32, u32), degrees: f32) -> tiny_skia::Transf
 }
 
 /// 把圖順時針轉 `degrees` 度，裁到沒有黑角
-pub fn straighten<P>(img: &mut Pixels<P>, degrees: f32)
+pub fn straighten<P>(img: &mut image::ImageBuffer<P, Vec<P::Subpixel>>, degrees: f32)
 where
-    P: Pixel<Subpixel = u8> + Send + Sync + 'static,
+    P: Pixel + Send + Sync + 'static,
+    P::Subpixel: imageproc::definitions::Clamp<f32> + Into<f32> + Send + Sync,
 {
     use imageproc::geometric_transformations::{Border, Interpolation, Projection, warp_into};
     if degrees == 0. {
@@ -111,7 +112,7 @@ where
     let projection = Projection::translate(-center_in.0, -center_in.1)
         .and_then(Projection::rotate(degrees.to_radians()))
         .and_then(Projection::translate(center_out.0, center_out.1));
-    let mut out = Pixels::<P>::new(out_size.0, out_size.1);
+    let mut out = image::ImageBuffer::<P, Vec<P::Subpixel>>::new(out_size.0, out_size.1);
     warp_into(
         img,
         projection,
@@ -312,6 +313,25 @@ mod tests {
         for (x, y) in [(0, 0), (ow - 1, 0), (0, oh - 1), (ow - 1, oh - 1)] {
             let p = out.get_pixel(x, y);
             assert!(p[0] > 200 || p[2] > 200, "({x}, {y}) 是 {p:?}");
+        }
+    }
+
+    /// 16 位元、浮點的圖也能拉直，大小跟 8 位元一樣（標註和存檔大小照這個算）
+    #[test]
+    fn every_color_type_can_be_straightened() {
+        use crate::image_editing::ImageOperation;
+        let op = ImageOperation::Straighten(790);
+        for img in [
+            DynamicImage::ImageRgb16(image::ImageBuffer::new(400, 300)),
+            DynamicImage::ImageLuma8(image::ImageBuffer::new(400, 300)),
+            DynamicImage::ImageRgba32F(image::ImageBuffer::new(400, 300)),
+        ] {
+            use image::GenericImageView;
+            let mut img = img;
+            let color = img.color();
+            op.process_image(&mut img).unwrap();
+            assert_eq!(img.dimensions(), straighten_size((400, 300), 7.9));
+            assert_eq!(img.color(), color);
         }
     }
 
