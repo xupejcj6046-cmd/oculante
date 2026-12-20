@@ -203,7 +203,14 @@ impl Default for EditState {
     }
 }
 
+/// Existing drawings and direct paint callers expect every new state to
+/// own the full set of brushes. Decode the embedded PNGs once per process.
 fn default_brushes() -> Vec<RgbaImage> {
+    static BRUSHES: std::sync::OnceLock<Vec<RgbaImage>> = std::sync::OnceLock::new();
+    BRUSHES.get_or_init(decode_brushes).clone()
+}
+
+fn decode_brushes() -> Vec<RgbaImage> {
     vec![
         image::load_from_memory(include_bytes!("../res/brushes/brush1.png"))
             .expect("Brushes must always load")

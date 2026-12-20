@@ -10,14 +10,18 @@ use log::{LevelFilter, error};
 
 use oculante::app::OculanteApp;
 use oculante::appstate::OculanteState;
-use oculante::utils::{Frame, Player, open_paths, path_from_arg, request_repaint};
+use oculante::utils::{Frame, open_paths, path_from_arg, request_repaint};
 use oculante::window_config::build_window_settings;
 
 fn main() -> eframe::Result<()> {
     let mut builder = Builder::from_default_env();
     if std::env::var("RUST_LOG").is_err() {
         builder
-            .filter_level(LevelFilter::Debug) // Default level
+            .filter_level(if cfg!(debug_assertions) {
+                LevelFilter::Debug
+            } else {
+                LevelFilter::Warn
+            })
             .filter_module("eframe", LevelFilter::Off)
             .filter_module("tracing", LevelFilter::Off)
             .filter_module("wgpu_core", LevelFilter::Off)
@@ -52,17 +56,7 @@ fn main() -> eframe::Result<()> {
         )
         .get_matches_from(args);
 
-    let mut state = OculanteState {
-        texture_channel: mpsc::channel(),
-        ..Default::default()
-    };
-
-    state.player = Player::new(
-        state.texture_channel.0.clone(),
-        state.persistent_settings.max_cache,
-        state.message_channel.0.clone(),
-        state.persistent_settings.decoders,
-    );
+    let mut state = OculanteState::default();
     state
         .player
         .cache
@@ -104,17 +98,21 @@ fn main() -> eframe::Result<()> {
         state.network_mode = true;
     }
 
-    let ws = build_window_settings();
+    let ws = build_window_settings(&state);
+
+    // On Windows the font scan can run while winit and the driver start.
+    #[cfg(windows)]
+    let app = OculanteApp::new(state).prepare_fonts();
 
     // Load application icon from embedded ICO
     let icon = {
         let icon_data = include_bytes!("../res/icons/icon.ico");
         image::load_from_memory(icon_data).ok().map(|img| {
-            let rgba = img.to_rgba8();
+            let rgba = img.into_rgba8();
             egui::IconData {
-                rgba: rgba.as_raw().clone(),
                 width: rgba.width(),
                 height: rgba.height(),
+                rgba: rgba.into_raw(),
             }
         })
     };
@@ -160,7 +158,14 @@ fn main() -> eframe::Result<()> {
         Ok(())
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    return eframe::run_native(
+        "oculante",
+        options,
+        Box::new(move |cc| Ok(Box::new(app.attach_window(&cc.egui_ctx)))),
+    );
+
+    #[cfg(not(any(windows, target_os = "macos")))]
     eframe::run_native(
         "oculante",
         options,

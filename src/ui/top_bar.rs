@@ -138,140 +138,153 @@ fn rotate_from_bar(state: &mut OculanteState, clockwise: bool) {
     state.reset_image = true;
 }
 
+/// A magnification step must never jump in the opposite direction.
+fn stepped_zoom(cur: f32, up: bool) -> Option<f32> {
+    const STEP: f32 = 1.25;
+    const MAX: f32 = 40.0;
+    const MIN: f32 = 0.01;
+    if !cur.is_finite() || cur <= 0. {
+        return None;
+    }
+    match up {
+        true if cur < MAX => Some((cur * STEP).min(MAX)),
+        false if cur > MIN => Some((cur / STEP).max(MIN)),
+        _ => None,
+    }
+}
+
+fn view_tools(ui: &mut Ui, s: &mut OculanteState, wide: bool) {
+    if bar_button(ui, "看整張", false)
+        .on_hover_text("整張圖片置中顯示，縮放到視窗內")
+        .clicked()
+    {
+        s.reset_image = true;
+    }
+    let cur = s.image_geometry.scale;
+    let mut target = None;
+    if wide {
+        let down = stepped_zoom(cur, false);
+        if ui.add_enabled_ui(down.is_some(), |ui| bar_button(ui, "−", false))
+            .inner.on_hover_text("縮小").clicked()
+        {
+            target = down;
+        }
+    }
+    let pct = cur * 100.;
+    let label = if !cur.is_finite() || cur <= 0. { "—".to_owned() }
+        else if pct >= 10. { format!("{pct:.0}%") }
+        else if pct >= 0.01 { format!("{pct:.2}%") }
+        else { "<0.01%".to_owned() };
+    if bar_button(ui, label, false)
+        .on_hover_text("點一下切回 100%　｜　滾輪以中心縮放")
+        .clicked()
+    {
+        target = Some(1.);
+    }
+    if wide {
+        let up = stepped_zoom(cur, true);
+        if ui.add_enabled_ui(up.is_some(), |ui| bar_button(ui, "＋", false))
+            .inner.on_hover_text("放大").clicked()
+        {
+            target = up;
+        }
+    }
+    if let Some(z) = target {
+        set_zoom(z, None, s);
+        s.reset_image = false;
+    }
+}
+
+#[cfg(test)]
+mod toolbar_zoom_tests {
+    use super::stepped_zoom;
+    #[test]
+    fn no_reverse_jump_on_tiny_or_oversized_fit() {
+        assert_eq!(stepped_zoom(0.001, false), None);
+        let next = stepped_zoom(0.001, true).unwrap();
+        assert!(next > 0.001 && next < 0.002);
+        assert_eq!(stepped_zoom(39.9, true), Some(40.));
+        assert_eq!(stepped_zoom(41., true), None);
+        assert_eq!(stepped_zoom(0.011, false), Some(0.01));
+        for bad in [f32::NAN, 0., -1., f32::INFINITY] {
+            assert_eq!(stepped_zoom(bad, false), None);
+            assert_eq!(stepped_zoom(bad, true), None);
+        }
+    }
+    #[test]
+    fn one_zoom_step_each_way_recovers_original() {
+        assert_eq!(stepped_zoom(stepped_zoom(1., true).unwrap(), false), Some(1.));
+    }
+}
+
 pub fn main_menu(ui: &mut Ui, state: &mut OculanteState) {
     let ctx = ui.ctx().clone();
 
     ui.horizontal_centered(|ui| {
-        let mut changed_channels = false;
-
-        if key_pressed(&ctx, state, RedChannel) {
-            state.persistent_settings.current_channel = ColorChannel::Red;
-            changed_channels = true;
-        }
-        if key_pressed(&ctx, state, GreenChannel) {
-            state.persistent_settings.current_channel = ColorChannel::Green;
-            changed_channels = true;
-        }
-        if key_pressed(&ctx, state, BlueChannel) {
-            state.persistent_settings.current_channel = ColorChannel::Blue;
-            changed_channels = true;
-        }
-        if key_pressed(&ctx, state, AlphaChannel) {
-            state.persistent_settings.current_channel = ColorChannel::Alpha;
-            changed_channels = true;
-        }
-        if key_pressed(&ctx, state, RGBChannel) {
-            state.persistent_settings.current_channel = ColorChannel::Rgb;
-            changed_channels = true;
-        }
-        if key_pressed(&ctx, state, RGBAChannel) {
-            state.persistent_settings.current_channel = ColorChannel::Rgba;
-            changed_channels = true;
-        }
-
-        // Force rgba while edit mode is open.
-        // TODO: display of channels should be done through a shader
-        if state.persistent_settings.edit_enabled
-            && state.persistent_settings.current_channel != ColorChannel::Rgba
-        {
-            state.persistent_settings.current_channel = ColorChannel::Rgba;
-            changed_channels = true;
-        }
-
         // 右邊留給開啟、選單（和沒有標題列時的最小化、最大化、關閉）
         let own_buttons = !crate::window_config::has_decorations();
-        let right_side = if own_buttons {
-            ICON_SIZE * 10.8
-        } else {
-            ICON_SIZE * 3.5
-        };
-        let room = |ui: &Ui, needed: f32| ui.available_width() - right_side > needed;
-
-        // 常用的放前面：上一張、下一張、排序、轉向、編輯、刪除、關閉圖片
-        if state.scrubber.len() > 1 {
+        let width = ui.available_width();
+        let show_text = width >= 720.;
+        let right_side = (if own_buttons { 230. } else { 94. }) + if show_text { 78. } else { 0. };
+        let room = |ui: &Ui, needed: f32| ui.available_width() - right_side > needed + 38.;
+        let nav = state.scrubber.len() > 1;
+        if nav && room(ui, 74.) {
+            let full = room(ui, 460.);
             if tooltip(
-                bar_button(ui, format!("{CARET_LEFT} 上一張"), false),
-                "上一張",
-                &lookup(&state.persistent_settings.shortcuts, &PreviousImage),
-                ui,
-            )
-            .clicked()
-            {
+                bar_button(ui, if full { format!("{CARET_LEFT} 上一張") } else { CARET_LEFT.to_string() }, false),
+                "上一張　·　Page Up 或滑鼠後退鍵", &lookup(&state.persistent_settings.shortcuts, &PreviousImage), ui,
+            ).clicked() {
                 prev_image(state)
             }
             if tooltip(
-                bar_button(ui, format!("下一張 {CARET_RIGHT}"), false),
-                "下一張",
-                &lookup(&state.persistent_settings.shortcuts, &NextImage),
-                ui,
-            )
-            .clicked()
-            {
+                bar_button(ui, if full { format!("下一張 {CARET_RIGHT}") } else { CARET_RIGHT.to_string() }, false),
+                "下一張　·　空白鍵、Page Down 或滑鼠前進鍵", &lookup(&state.persistent_settings.shortcuts, &NextImage), ui,
+            ).clicked() {
                 next_image(state)
             }
         }
-
-        if state.current_path.is_some() && room(ui, 120.) {
-            sort_menu(ui, state);
-        }
-
         if state.current_image.is_some() {
-            ui.separator();
-            if room(ui, 70.)
-                && bar_button(ui, "向左轉", false)
-                    .on_hover_text("逆時針轉 90 度（在編輯面板按「存檔」才會寫進檔案）")
-                    .clicked()
-            {
-                rotate_from_bar(state, false);
+            if nav && room(ui, 530.) {
+                ui.label(RichText::new(format!("{} / {}", state.scrubber.index + 1, state.scrubber.len())).weak())
+                    .on_hover_text("目前張數 / 全部張數");
             }
-            if room(ui, 70.)
-                && bar_button(ui, "向右轉", false)
-                    .on_hover_text("順時針轉 90 度（在編輯面板按「存檔」才會寫進檔案）")
-                    .clicked()
+            if room(ui, 162.) {
+                if nav { ui.separator(); }
+                let wide = room(ui, 311.);
+                view_tools(ui, state, wide);
+            } else if room(ui, 77.) && bar_button(ui, "看整張", false).clicked() {
+                state.reset_image = true;
+            }
+
+            if room(ui, 100.) {
+                ui.separator();
+                let editing = state.persistent_settings.edit_enabled;
+                let text = if editing { "收合編輯" } else { "編輯" };
+                if tooltip(
+                    bar_button(ui, format!("{PENCIL_SIMPLE_LINE} {text}"), editing),
+                    "調整、濾鏡、畫圖、裁切與存檔", &lookup(&state.persistent_settings.shortcuts, &EditMode), ui,
+                ).clicked() {
+                    state.persistent_settings.edit_enabled = !editing;
+                }
+            }
+            if room(ui, 62.) && !state.persistent_settings.advanced_edit
+                && ui.add_enabled_ui(simple_edit::can_quick_crop(state), |ui| bar_button(ui, "裁切", false))
+                    .inner.on_hover_text("直接在圖片上拉框，再按「套用裁切」").clicked()
             {
+                simple_edit::quick_crop(&ctx, state);
+            }
+            if room(ui, 71.) && bar_button(ui, "右轉", false)
+                .on_hover_text("順時針轉 90 度，存檔後才會改到檔案").clicked() {
                 rotate_from_bar(state, true);
             }
-            if room(ui, 60.)
-                && tooltip(
-                    bar_button(
-                        ui,
-                        format!("{PENCIL_SIMPLE_LINE} 編輯"),
-                        state.persistent_settings.edit_enabled,
-                    ),
-                    "裁切、轉向、調亮度、存檔",
-                    &lookup(&state.persistent_settings.shortcuts, &EditMode),
-                    ui,
-                )
-                .clicked()
-            {
-                state.persistent_settings.edit_enabled = !state.persistent_settings.edit_enabled;
+            if room(ui, 71.) && bar_button(ui, "左轉", false)
+                .on_hover_text("逆時針轉 90 度，存檔後才會改到檔案").clicked() {
+                rotate_from_bar(state, false);
             }
-        }
-
-        if state.current_path.is_some()
-            && room(ui, 70.)
-            && tooltip(
-                bar_button(ui, format!("{TRASH} 刪除"), false),
-                if DELETE_TO_TRASH {
-                    "移到資源回收筒（之後可以從資源回收筒還原）"
-                } else {
-                    "刪除檔案"
-                },
-                &lookup(&state.persistent_settings.shortcuts, &DeleteFile),
-                ui,
-            )
-            .clicked()
-        {
-            request_delete_current_file(ui.ctx(), state);
-        }
-
-        if state.current_image.is_some()
-            && room(ui, 90.)
-            && bar_button(ui, "關閉圖片", false)
-                .on_hover_text("不看這張圖了，畫面清空。不會刪除檔案，也不會關掉程式。")
-                .clicked()
-        {
-            close_image(state);
+            if state.current_path.is_some() && room(ui, 152.) {
+                ui.separator();
+                sort_menu(ui, state);
+            }
         }
 
         if state.current_path.is_some() && !state.is_loaded {
@@ -336,70 +349,11 @@ pub fn main_menu(ui: &mut Ui, state: &mut OculanteState) {
             }));
         }
 
-        // 色版（專業用）：只看紅、綠、藍或透明度
-        if room(ui, 80.) {
-            ui.add_enabled_ui(!state.persistent_settings.edit_enabled, |ui| {
-                ui.spacing_mut().button_padding = Vec2::new(10., 0.);
-                ui.spacing_mut().interact_size.y = BUTTON_HEIGHT_SMALL;
-                ui.spacing_mut().combo_width = 1.;
-                ui.spacing_mut().icon_width = 0.;
-
-                let color = if ui.style().visuals.dark_mode {
-                    WHITE
-                } else {
-                    BLACK
-                };
-                ui.style_mut().visuals.widgets.inactive.fg_stroke = Stroke::new(1., color);
-
-                if !ui.style().visuals.dark_mode {
-                    ui.style_mut().visuals.override_text_color = Some(WHITE);
-                    ui.style_mut().visuals.widgets.inactive.weak_bg_fill = BLACK;
-                    ui.style_mut().visuals.widgets.hovered.weak_bg_fill = BLACK;
-                }
-
-                egui::ComboBox::from_id_salt("channels")
-                    .icon(blank_icon)
-                    .selected_text(RichText::new(
-                        state
-                            .persistent_settings
-                            .current_channel
-                            .to_string()
-                            .to_uppercase(),
-                    ))
-                    .show_ui(ui, |ui| {
-                        for channel in ColorChannel::iter() {
-                            let r = ui.selectable_value(
-                                &mut state.persistent_settings.current_channel,
-                                channel,
-                                RichText::new(channel.to_string().to_uppercase()),
-                            );
-
-                            if tooltip(
-                                r,
-                                &channel.to_string(),
-                                &channel.hotkey(&state.persistent_settings.shortcuts),
-                                ui,
-                            )
-                            .clicked()
-                            {
-                                changed_channels = true;
-                            }
-                        }
-                    })
-                    .response
-                    .on_hover_text("色版：只看紅、綠、藍或透明度");
-            });
-        }
-
-        // Channel changes are picked up by the renderer each frame via
-        // persistent_settings.current_channel — no GPU state update needed here.
-        _ = changed_channels;
-
         drag_area(ui, state);
 
         ui.add_space((ui.available_width() - right_side + ICON_SIZE / 2.).max(0.));
 
-        if unframed_button(FOLDER, ui)
+        if unframed_button(if show_text { format!("{FOLDER} 開啟") } else { FOLDER.to_owned() }, ui)
             .on_hover_text("開啟圖片（按住 Shift 從目前圖片的資料夾開始）")
             .clicked()
         {
@@ -461,34 +415,6 @@ pub fn main_menu(ui: &mut Ui, state: &mut OculanteState) {
     });
 }
 
-/// While one channel is shown, a note at the bottom of the image area says which
-/// and how to get back, in the middle of what the panels leave. The top bar drew it
-/// before and cut it off, also in 0.9.6 (#816).
-pub fn channel_notice(ui: &Ui, state: &OculanteState) {
-    if state.persistent_settings.current_channel == ColorChannel::Rgba {
-        return;
-    }
-    let mut job = LayoutJob::simple(
-        format!(
-            "正在看 {} 色版，按「{}」回到全彩。",
-            state.persistent_settings.current_channel,
-            ColorChannel::Rgba.hotkey(&state.persistent_settings.shortcuts)
-        ),
-        FontId::proportional(13.),
-        TEXT.of(ui),
-        1000.,
-    );
-    job.halign = Align::Center;
-    let galley = ui.painter().layout_job(job);
-    let pos = ui.max_rect().shrink(50.).center_bottom();
-    ui.painter().rect_filled(
-        galley.rect.translate(pos.to_vec2()).expand(8.),
-        ui.get_rounding(BUTTON_HEIGHT_SMALL),
-        opacity(FIELD.of(ui), Opacity::Strong),
-    );
-    ui.painter().galley(pos, galley, TEXT.of(ui));
-}
-
 pub fn draw_hamburger_menu(ui: &mut Ui, state: &mut OculanteState) {
     let ctx = ui.ctx().clone();
 
@@ -498,13 +424,29 @@ pub fn draw_hamburger_menu(ui: &mut Ui, state: &mut OculanteState) {
         ui.style_mut().visuals.widgets.inactive.expansion = 20.;
         ui.style_mut().override_text_style = Some(egui::TextStyle::Heading);
 
-        ui.menu_button(RichText::new(LIST).size(ICON_SIZE), |ui| {
-            if ui.styled_button(format!("{MOVE} 重設檢視（整張放進視窗）")).clicked() {
+        let menu = if ctx.content_rect().width() >= 720. { format!("{LIST} 更多") } else { LIST.to_owned() };
+        ui.menu_button(RichText::new(menu).size(ICON_SIZE), |ui| {
+            if state.current_image.is_some() {
+                let editing = state.persistent_settings.edit_enabled;
+                if ui.styled_button(if editing { "收合編輯面板" } else { "編輯圖片" }).clicked() {
+                    state.persistent_settings.edit_enabled = !editing;
+                    ui.close();
+                }
+                if simple_edit::can_quick_crop(state) && ui.styled_button("拉框裁切").clicked() {
+                    simple_edit::quick_crop(&ctx, state);
+                    ui.close();
+                }
+                if state.current_path.is_some() {
+                    sort_menu(ui, state);
+                }
+                ui.separator();
+            }
+            if ui.styled_button(format!("{MOVE} 看整張（固定置中）")).clicked() {
                 state.reset_image = true;
                 ui.close();
             }
 
-            if ui.styled_button(format!("{FRAME} 原始大小 1:1")).clicked() {
+            if ui.styled_button(format!("{FRAME} 原始大小 100%")).clicked() {
                 set_zoom(
                     1.0,
                     Some(nalgebra::Vector2::new(
@@ -555,6 +497,7 @@ pub fn draw_hamburger_menu(ui: &mut Ui, state: &mut OculanteState) {
                             .player
                             .image_sender
                             .send(crate::utils::Frame::new_still(img));
+                        ctx.request_repaint();
                         // Since pasted data has no path, make sure it's not set
                         state.send_message_info("已貼上圖片");
                     }
@@ -573,6 +516,21 @@ pub fn draw_hamburger_menu(ui: &mut Ui, state: &mut OculanteState) {
                 ui.close();
             }
 
+            if state.current_image.is_some() {
+                ui.separator();
+                if ui.styled_button("關閉圖片").on_hover_text("保留原檔，回到開啟畫面").clicked() {
+                    close_image(state);
+                    ui.close();
+                }
+                if state.current_path.is_some() {
+                    let action = if DELETE_TO_TRASH { "移到資源回收筒…" } else { "刪除檔案…" };
+                    if ui.styled_button(format!("{TRASH} {action}")).clicked() {
+                        request_delete_current_file(ui.ctx(), state);
+                        ui.close();
+                    }
+                }
+                ui.separator();
+            }
             if ui.styled_button(format!("{GEAR} 偏好設定")).clicked() {
                 state.settings_enabled = !state.settings_enabled;
                 ui.close();

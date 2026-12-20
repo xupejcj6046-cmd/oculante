@@ -666,7 +666,7 @@ pub fn save_edited(
     let _ = plan;
     // 進階面板「暫時關掉所有編輯」時結果是空的，存下去檔案就毀了
     if image.width() == 0 || image.height() == 0 {
-        anyhow::bail!("沒有可以存的圖（進階面板的「暫時關掉所有編輯」是不是勾著？）");
+        anyhow::bail!("預覽尚未完成，請稍後再試。");
     }
     // 修改時間也在這裡面放回去
     let warning = super::save_with_encoding(image, dest, source, encoders)?;
@@ -702,21 +702,12 @@ pub fn simple_edit_ui(
     // 簡單編輯不畫筆刷
     state.edit_state.painting = false;
 
+    let mut jump_save = false;
     ui.horizontal(|ui| {
-        ui.heading("簡單編輯");
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui
-                .button("進階 ▸")
-                .on_hover_text("原本的完整工具：濾鏡、色階、曲線、繪圖、標註等，目前的編輯會保留")
-                .clicked()
-            {
-                if state.edit_state.simple.busy() {
-                    cancel_modes(state);
-                    *image_changed = true;
-                }
-                state.persistent_settings.advanced_edit = true;
-            }
-        });
+        ui.heading("編輯圖片");
+        if ui.button("存檔選項").on_hover_text("跳到存檔區，不會直接覆蓋圖片").clicked() {
+            jump_save = true;
+        }
     });
 
     // 分頁，換圖也記得在哪一頁
@@ -750,15 +741,17 @@ pub fn simple_edit_ui(
         }
         ctx.data_mut(|d| d.insert_temp(tab_id, tab));
     }
-    // 只有「畫圖」頁滑鼠拿來畫，其他頁拿來拖圖
+    // 只在畫圖頁啟用畫筆。所有頁面都保持底圖置中。
     // （沒有工具時標註那邊會收掉打到一半的字和選取）
     if tab != Tab::Draw {
         state.edit_state.annotate.tool = None;
     }
     state.edit_state.simple.show_grid = false;
 
-    egui::ScrollArea::vertical()
-        .scroll_source(egui::containers::scroll_area::ScrollSource::ALL)
+    let scroll = egui::ScrollArea::vertical();
+    let from_top = ctx.data_mut(|data| data.remove_temp::<bool>(Id::new("quick_crop_top"))).unwrap_or(false);
+    let scroll = if from_top || tab != before { scroll.vertical_scroll_offset(0.) } else { scroll };
+    scroll.scroll_source(egui::containers::scroll_area::ScrollSource::ALL)
         .show(ui, |ui| {
             ui.vertical_centered_justified(|ui| {
                 match tab {
@@ -790,22 +783,17 @@ pub fn simple_edit_ui(
                     .clicked()
                 {
                     state.edit_state = Default::default();
+                    state.reset_image = true;
                     *image_changed = true;
                     *pixels_changed = true;
+                }
+                if jump_save {
+                    ui.scroll_to_cursor(Some(Align::TOP));
                 }
                 save_section(ui, state, &ctx);
             });
         });
 
-    if state.edit_state.simple.cropping {
-        crop_canvas(
-            &ctx,
-            &mut state.edit_state.simple,
-            &state.image_geometry,
-            state.pointer_over_ui || state.window_was_open,
-            &mut state.edit_state.block_panning,
-        );
-    }
     if state.edit_state.simple.perspective.is_some() {
         geometry::perspective_canvas(
             &ctx,
@@ -869,6 +857,7 @@ fn crop_section(ui: &mut Ui, state: &mut OculanteState, image_changed: &mut bool
                 .edit_state
                 .image_op_stack
                 .retain(|item| !matches!(item.operation, ImageOperation::Crop(_)));
+            state.reset_image = true;
             *image_changed = true;
         }
     } else {
@@ -972,7 +961,7 @@ pub fn save_blocker(state: &OculanteState) -> &'static str {
     } else if !state.is_loaded || !image_is_current(state) {
         "圖還在載入"
     } else if state.edit_state.skip_processing {
-        "進階面板的「暫時關掉所有編輯」勾著，先取消再存檔"
+        "舊編輯檔暫停了處理，請先還原編輯"
     } else {
         ""
     }
@@ -1445,7 +1434,7 @@ fn hit(rect_screen: Rect, pos: Pos2) -> Option<CropDrag> {
 }
 
 /// 圖上的拉框：滑鼠和畫出來的框。座標用圖的 0 到 1，跟著縮放和平移換算。
-fn crop_canvas(
+pub(crate) fn crop_canvas(
     ctx: &egui::Context,
     simple: &mut SimpleEdit,
     geo: &ImageGeometry,
@@ -1462,25 +1451,31 @@ fn crop_canvas(
     let to_image = |p: Pos2| pos2((p.x - origin.x) / size.x, (p.y - origin.y) / size.y);
     let ratio = simple.aspect.ratio(dims, simple.portrait);
 
-    let (hover, pressed, down, released, middle) = ctx.input(|i| {
-        (
-            i.pointer.hover_pos(),
-            i.pointer.primary_pressed(),
-            i.pointer.primary_down(),
-            i.pointer.primary_released(),
-            i.pointer.button_down(egui::PointerButton::Middle),
-        )
-    });
-    // 拉框時左鍵不拖圖，中鍵照樣可以拖
-    *block_panning = !middle;
-
-    let rect_screen = simple
-        .crop
-        .map(crop_rect)
+    // Process the actual event coordinates. A complete gesture can arrive in one frame.
+    use egui::{Event, PointerButton as PB};
+    let canvas = crate::image_editing::canvas_rect(ctx);
+    let blocked = |pos: Pos2| pointer_over_ui || !canvas.contains(pos)
+        || ctx.layer_id_at(pos).is_some_and(|l| l.order != egui::Order::Background);
+    let (events, down, hover) = ctx.input(|i| (
+        i.events.iter().filter(|e| matches!(e, Event::PointerButton { button: PB::Primary, .. }
+            | Event::PointerMoved(_) | Event::PointerGone | Event::WindowFocused(false)))
+            .cloned().collect::<Vec<_>>(),
+        i.pointer.primary_down(), i.pointer.hover_pos(),
+    ));
+    *block_panning = true;
+    let screen_rect = |simple: &SimpleEdit| simple.crop.map(crop_rect)
         .map(|r| Rect::from_min_max(to_screen(r.min), to_screen(r.max)));
-
-    if let Some(pos) = hover {
-        if pressed && !pointer_over_ui {
+    let finish = |simple: &mut SimpleEdit| {
+        if simple.drag.take().is_some() && let Some(r) = simple.crop.map(crop_rect)
+            && (r.width() * size.x < 4. || r.height() * size.y < 4.)
+        {
+            simple.crop = None;
+        }
+    };
+    for ev in events {
+        if let Event::PointerButton { pos, button: PB::Primary, pressed: true, .. } = ev {
+            if simple.drag.is_some() || blocked(pos) { continue; }
+            let rect_screen = screen_rect(simple);
             let p = to_image(pos);
             simple.drag = match rect_screen.and_then(|r| hit(r, pos)) {
                 Some(CropDrag::Move(_)) => {
@@ -1493,9 +1488,18 @@ fn crop_canvas(
                 }
                 None => None,
             };
+            continue;
         }
-
-        if down && let Some(drag) = simple.drag {
+        if matches!(ev, Event::PointerGone | Event::WindowFocused(false)) {
+            finish(simple);
+            continue;
+        }
+        let (pos, release) = match ev {
+            Event::PointerMoved(pos) => (pos, false),
+            Event::PointerButton { pos, button: PB::Primary, pressed: false, .. } => (pos, true),
+            _ => continue,
+        };
+        if let Some(drag) = simple.drag {
             let p = to_image(pos);
             let current = simple.crop.map(crop_rect);
             let new = match drag {
@@ -1521,8 +1525,12 @@ fn crop_canvas(
             }
             ctx.request_repaint();
         }
-
-        if !pointer_over_ui {
+        if release { finish(simple); }
+    }
+    if !down { finish(simple); }
+    if let Some(pos) = hover {
+        if !blocked(pos) {
+            let rect_screen = screen_rect(simple);
             let icon = match simple.drag.or_else(|| rect_screen.and_then(|r| hit(r, pos))) {
                 Some(CropDrag::Corner(0 | 2)) => CursorIcon::ResizeNwSe,
                 Some(CropDrag::Corner(_)) => CursorIcon::ResizeNeSw,
@@ -1532,16 +1540,6 @@ fn crop_canvas(
                 _ => CursorIcon::Crosshair,
             };
             ctx.set_cursor_icon(icon);
-        }
-    }
-
-    if released && simple.drag.is_some() {
-        simple.drag = None;
-        // 太小的框當成點了一下，不算
-        if let Some(r) = simple.crop.map(crop_rect)
-            && (r.width() * size.x < 4. || r.height() * size.y < 4.)
-        {
-            simple.crop = None;
         }
     }
 
@@ -2284,5 +2282,110 @@ mod tests {
         let (inner, path) = current_frame(frame, 7).unwrap();
         assert_eq!(path, Some(PathBuf::from("a.png")));
         assert_eq!(inner.get_image(), Some(image));
+    }
+}
+
+pub fn can_quick_crop(state: &OculanteState) -> bool {
+    state.is_loaded && state.current_image.is_some() && !state.animated
+        && !state.edit_state.simple.busy() && !state.persistent_settings.advanced_edit
+}
+
+pub fn quick_crop(ctx: &egui::Context, state: &mut OculanteState) {
+    if !can_quick_crop(state) { return; }
+    state.persistent_settings.edit_enabled = true;
+    ctx.data_mut(|d| {
+        d.insert_temp(egui::Id::new("simple_edit_tab"), Tab::Transform);
+        d.insert_temp(egui::Id::new("quick_crop_top"), true);
+    });
+    start_crop(state);
+    // Refresh the preview while pre-existing crop and resize operations are paused.
+    state.edit_state.simple.changed = true;
+}
+
+#[cfg(test)]
+mod quick_crop_tests {
+    use super::*;
+
+    #[test]
+    fn crop_shortcut_requires_a_ready_still_and_leaves_other_tools_alone() {
+        let ctx = egui::Context::default();
+        let mut st = OculanteState::default();
+        st.persistent_settings.edit_enabled = false;
+        st.persistent_settings.advanced_edit = false;
+        quick_crop(&ctx, &mut st);
+        assert!(!st.edit_state.simple.cropping);
+        st.current_image = Some(std::sync::Arc::new(image::DynamicImage::new_rgb8(30, 20)));
+        assert!(!can_quick_crop(&st));
+        st.is_loaded = true;
+        st.animated = true;
+        assert!(!can_quick_crop(&st));
+        st.animated = false;
+        st.persistent_settings.advanced_edit = true;
+        quick_crop(&ctx, &mut st);
+        assert!(!st.persistent_settings.edit_enabled);
+        assert!(!st.edit_state.simple.cropping);
+        st.persistent_settings.advanced_edit = false;
+        assert!(can_quick_crop(&st));
+        quick_crop(&ctx, &mut st);
+        assert!(st.persistent_settings.edit_enabled && st.edit_state.simple.cropping && st.reset_image);
+        assert_eq!(ctx.data(|d| d.get_temp::<Tab>(egui::Id::new("simple_edit_tab"))), Some(Tab::Transform));
+        assert!(!can_quick_crop(&st));
+        st.edit_state.simple.crop = Some([0.1, 0.2, 0.1, 0.2]);
+        quick_crop(&ctx, &mut st);
+        assert_eq!(st.edit_state.simple.crop, Some([0.1, 0.2, 0.1, 0.2]));
+        finish_crop(&mut st, false);
+        assert!(st.edit_state.image_op_stack.is_empty());
+        assert!(!st.edit_state.simple.cropping);
+    }
+}
+
+#[cfg(test)]
+mod fast_drag_tests {
+    use super::*;
+    use egui::{Event, PointerButton};
+    fn button(pos: Pos2, pressed: bool) -> Event {
+        Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() }
+    }
+    fn feed(simple: &mut SimpleEdit, events: Vec<Event>, blocked: bool) {
+        let ctx = egui::Context::default();
+        let geo = ImageGeometry { scale: 1., offset: nalgebra::Vector2::new(0., 40.), dimensions: (400, 400) };
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.,600.));
+        let mut pass = true;
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect:Some(screen), events, focused:true, ..Default::default() }, |ui| {
+            if !pass { return; }
+            pass = false;
+            ui.ctx().data_mut(|d|d.insert_temp(Id::new(crate::image_editing::CANVAS_RECT),
+                Rect::from_min_size(pos2(0.,40.),vec2(400.,400.))));
+            let mut block = false;
+            crop_canvas(ui.ctx(), simple, &geo, blocked, &mut block);
+            assert!(block);
+        });
+        // 測試不畫出來，貼圖資料要明講不用，除錯版才不會當成漏掉
+        output.textures_delta.clear();
+    }
+    #[test]
+    fn fast_press_and_release_during_one_frame_makes_a_box() {
+        let mut s = SimpleEdit::default();
+        feed(&mut s, vec![button(pos2(100.,140.),true), Event::PointerMoved(pos2(225.,260.)),button(pos2(300.,340.),false)], false);
+        assert_eq!(s.crop,Some([0.25;4]));
+        assert!(s.drag.is_none());
+        feed(&mut s,vec![button(pos2(200.,240.),true),button(pos2(300.,340.),false)], false);
+        assert_eq!(s.crop,Some([0.5,0.5,0.,0.]));
+    }
+    #[test]
+    fn quick_drag_ignores_panels_popups_and_accidental_clicks() {
+        let mut s = SimpleEdit::default();
+        for (p,block) in [(pos2(401.,190.),false),(pos2(80.,30.),false),(pos2(100.,140.),true),(pos2(299.,339.),false)] {
+            feed(&mut s,vec![button(p,true),button(pos2(300.,340.),false)],block);
+            assert_eq!(s.crop,None);
+        }
+    }
+    #[test]
+    fn out_of_window_release_and_pointer_loss_finish_the_gesture() {
+        let mut s = SimpleEdit::default();
+        feed(&mut s,vec![button(pos2(200.,240.),true),button(pos2(-80.,-30.),false)],false);
+        assert_eq!(s.crop,Some([0.,0.,0.5,0.5]));
+        feed(&mut s,vec![button(pos2(300.,340.),true),Event::PointerGone],false);
+        assert!(s.drag.is_none());
     }
 }

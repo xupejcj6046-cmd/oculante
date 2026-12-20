@@ -333,7 +333,3 @@ pub fn lookup(shortcuts: &Shortcuts, command: &InputEvent) -> String {
     }
     "None".into()
 }
-
-pub fn keypresses_as_string(shortcut: &Shortcut) -> String {
-    shortcut.to_string_pretty()
-}

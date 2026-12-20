@@ -36,19 +36,20 @@ impl Default for WindowSettings {
 }
 
 /// Build window settings from the current platform and user preferences.
-pub fn build_window_settings() -> WindowSettings {
+pub fn build_window_settings(state: &crate::appstate::OculanteState) -> WindowSettings {
     let mut ws = WindowSettings::default();
 
     // Apply saved window geometry
-    if let Ok(volatile_settings) = crate::settings::VolatileSettings::load()
-        && volatile_settings.window_geometry != Default::default()
+    let volatile_settings = &state.volatile_settings;
+    if volatile_settings.window_geometry != Default::default()
     {
         ws.width = volatile_settings.window_geometry.1.0;
         ws.height = volatile_settings.window_geometry.1.1;
     }
 
     // Apply persistent settings
-    if let Ok(settings) = crate::settings::PersistentSettings::load() {
+    {
+        let settings = &state.persistent_settings;
         ws.vsync = settings.vsync;
         ws.decorations = !settings.borderless;
         ws.min_size = Some(settings.min_window_size);

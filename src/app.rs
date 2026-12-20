@@ -33,17 +33,20 @@ pub struct OculanteApp {
     texture_area: Option<Rect>,
     /// Frames that arrived late in a pass, for the start of the next one, in their order
     held_frames: Vec<Frame>,
-    /// Glow renderer for direct GL rendering (created on the first frame)
+    /// Initialized only when an image has pixels to upload.
     renderer: Option<GlowRenderer>,
     /// Tiles covering the current image. One tile for images that fit in the
     /// renderer's tile size; a grid for anything larger.
     image_tiles: Vec<GlowTile>,
+    stage: glow_renderer::Stage,
     /// Format of the uploaded image (selects the channel swizzle)
     image_format: TexFormat,
     /// Some pixels of the uploaded image are not opaque
     image_transparent: bool,
     /// The animation that is playing, with its frames and its clock
     animation: Option<Animation>,
+    /// 哪一次載入失敗了，換下一張就不算
+    failed_load: Option<usize>,
     /// Checker texture for transparency grid
     checker_texture: Option<egui::TextureHandle>,
     /// Set when a new image arrives; cleared after upload resets the view
@@ -52,9 +55,6 @@ pub struct OculanteApp {
     compare_geometry: Option<ImageGeometry>,
     /// True if the most recent frame is from an image in the compare menu
     last_frame_was_compared_image: bool,
-    /// True if egui owned the pointer when the current press started.
-    /// Prevents image drag for the entire press duration.
-    egui_started_press: bool,
     /// True if two fingers on a trackpad scrolled last, not a mouse wheel
     trackpad_scrolled: bool,
     /// A pinch on a touchpad that Windows gives as Ctrl and the wheel
@@ -74,16 +74,10 @@ pub struct OculanteApp {
     window_fitted_once: bool,
     /// Fonts of the system for scripts the built-in fonts do not cover
     system_fonts: SystemFonts,
-    /// The version of the image and its edits the numbers of the info panel were
-    /// asked for last, and when
-    info_requested: Option<(InfoVersion, Instant)>,
-    /// The version they are being computed for
-    info_running: Option<InfoVersion>,
+    /// The file picker may prepare one visible still without displaying it.
+    #[cfg(not(feature = "file_open"))]
+    open_hint: Option<std::path::PathBuf>,
 }
-
-/// While an edit changes, the numbers of the info panel are computed again at most
-/// this often. Each time the edited image is copied for it.
-const INFO_INTERVAL: Duration = Duration::from_millis(200);
 
 /// The frames of an animation and the time to show the next one. The frames
 /// arrive from the loader thread while the first ones are already playing.
@@ -178,7 +172,10 @@ enum SystemFonts {
 }
 
 impl OculanteApp {
-    pub fn new(state: OculanteState) -> Self {
+    pub fn new(mut state: OculanteState) -> Self {
+        // Ignore a previously selected individual channel or expert mode.
+        state.persistent_settings.current_channel = ColorChannel::Rgba;
+        state.persistent_settings.advanced_edit = false;
         Self {
             state,
             first_frame: true,
@@ -187,14 +184,15 @@ impl OculanteApp {
             held_frames: Vec::new(),
             renderer: None,
             image_tiles: Vec::new(),
+            stage: Default::default(),
             image_format: TexFormat::Rgba8,
             image_transparent: false,
             animation: None,
+            failed_load: None,
             checker_texture: None,
             reset_after_upload: false,
             compare_geometry: None,
             last_frame_was_compared_image: false,
-            egui_started_press: false,
             trackpad_scrolled: false,
             wheel_pinch: WheelPinch::default(),
             last_system_theme: None,
@@ -204,8 +202,8 @@ impl OculanteApp {
             window_settled: None,
             window_fitted_once: false,
             system_fonts: SystemFonts::Loaded,
-            info_requested: None,
-            info_running: None,
+            #[cfg(not(feature = "file_open"))]
+            open_hint: None,
         }
     }
 
@@ -267,12 +265,62 @@ impl OculanteApp {
         }
     }
 
+    fn stage_options(&self) -> glow_renderer::Options {
+        let p = &self.state.persistent_settings;
+        glow_renderer::Options {
+            filter: TexFilter {
+                linear_min: p.linear_min_filter,
+                linear_mag: p.linear_mag_filter,
+                mipmaps: p.use_mipmaps,
+            },
+            color: p.decoders.color_management,
+        }
+    }
+
+    fn plain_still(&self) -> bool {
+        self.state.is_loaded
+            && self.state.shown_path.is_some()
+            && self.state.shown_path == self.state.current_path
+            && self.animation.is_none()
+            && !self.state.animated
+            && !self.last_frame_was_compared_image
+            && !self.state.network_mode
+            && !self.state.persistent_settings.edit_enabled
+            && !self.state.persistent_settings.info_enabled
+            && !self.state.settings_enabled
+            && self.state.persistent_settings.current_channel == ColorChannel::Rgba
+            && self.state.edit_state.result_pixel_op.width() == 0
+            && self.state.edit_state.result_image_op.width() == 0
+            && !self.state.edit_state.simple.busy()
+            && self.state.sequence().is_none()
+            && self.state.player.cache.cache_size >= 2
+    }
+
+    fn idle_upload(&mut self, ctx: &egui::Context, frame: &eframe::Frame, next: Option<std::path::PathBuf>) {
+        let (Some(gl), Some(renderer)) = (frame.gl(), &self.renderer) else { return };
+        if !self.plain_still() || self.state.window_was_open || self.texture_dirty || self.texture_area.is_some() {
+            self.stage.clear(gl,renderer);
+            return;
+        }
+        let options = self.stage_options();
+        let load = self.state.player.current_load();
+        if let Some(next) = next {
+            self.stage.plan(gl,renderer,next,load,options);
+        }
+        let cache = &self.state.player.cache;
+        let budget = cache.spare_bytes().min(cache.byte_budget / 4);
+        self.stage.step(gl,renderer,ctx,load,options,budget,|path| {
+            cache.get(path,0).or_else(|| cache.ahead.peek(path,options.color))
+        });
+    }
+
     /// Upload or re-upload the current image as GL texture tile(s).
     /// Channel selection happens in the shader, so this is only needed when pixels change.
     fn upload_image_to_glow(&mut self, gl: &glow::Context) {
-        let Some(renderer) = &self.renderer else {
-            return;
-        };
+        if self.renderer.is_none() {
+            self.renderer = Some(GlowRenderer::new(gl));
+        }
+        let Some(renderer) = &self.renderer else { return };
 
         // Prefer the edit result if present. Animations show their frames unedited.
         let edit_result = &self.state.edit_state.result_pixel_op;
@@ -292,17 +340,25 @@ impl OculanteApp {
         debug!("Uploading {:?} as {:?}", img.color(), format);
         let bytes = layout.as_bytes();
 
-        let filter = TexFilter {
-            linear_min: self.state.persistent_settings.linear_min_filter,
-            linear_mag: self.state.persistent_settings.linear_mag_filter,
-            mipmaps: self.state.persistent_settings.use_mipmaps,
-        };
+        let options = self.stage_options();
+        let filter = options.filter;
 
         self.image_transparent = glow_renderer::has_transparency(bytes, format);
         let premultiply = self.premultiply();
 
-        // Update in place if the tile layout is unchanged, otherwise start over
-        if !renderer.update_tiles(
+        // Only a freshly accepted, normal still may claim a complete transfer.
+        // Never bypass file validation, metadata, history or saved edit processing.
+        let prepared = if self.state.new_image_loaded && self.plain_still()
+            && let (Some(image), Some(path)) = (&self.state.current_image, &self.state.shown_path)
+        {
+            self.stage.take(image, self.state.player.current_load(), path, options)
+        } else {
+            None
+        };
+        self.stage.clear(gl, renderer);
+        if let Some(tiles) = prepared {
+            renderer.delete_tiles(gl, std::mem::replace(&mut self.image_tiles, tiles));
+        } else if !renderer.update_tiles(
             gl,
             &mut self.image_tiles,
             bytes,
@@ -340,7 +396,7 @@ impl OculanteApp {
 
     /// Upload only a part of the edit result, painting changes a little of it at a time
     fn upload_area_to_glow(&mut self, gl: &glow::Context, area: Rect) {
-        if self.renderer.is_some() && !self.update_area_on_gpu(gl, area) {
+        if !self.update_area_on_gpu(gl, area) {
             self.upload_image_to_glow(gl);
         }
     }
@@ -425,15 +481,8 @@ impl OculanteApp {
         }
     }
 
-    fn first_frame_setup(&mut self, ctx: &egui::Context) {
-        set_repaint_context(ctx);
+    fn built_in_fonts() -> FontDefinitions {
         let mut fonts = FontDefinitions::default();
-        egui_extras::install_image_loaders(ctx);
-
-        // Apply user UI scale on top of system DPI
-        ctx.set_zoom_factor(self.state.persistent_settings.ui_scale);
-        ctx.options_mut(|o| o.zoom_with_keyboard = false);
-
         // No offsets for text or icons, egui 0.36 centres both. The ones the old
         // egui needed put text too high and icons too low.
         fonts
@@ -466,11 +515,58 @@ impl OculanteApp {
             vec!["inter-bold".into()],
         );
 
+        fonts
+    }
+
+    /// Schedule the same font selection once. Never wait on it on the UI thread.
+    #[cfg(windows)]
+    pub fn prepare_fonts(mut self) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        if std::thread::Builder::new().name("oc-fonts".into()).spawn(move || {
+            if tx.send(load_system_fonts(Self::built_in_fonts())).is_ok() {
+                request_repaint();
+            }
+        }).is_ok() {
+            self.system_fonts = SystemFonts::Loading(rx);
+        }
+        self
+    }
+
+    /// Set fonts, DPI and theme before the first layout instead of changing them
+    /// halfway through the first frame. The regular first pass is the fallback.
+    #[cfg(windows)]
+    pub fn attach_window(mut self, ctx: &egui::Context) -> Self {
+        self.first_frame_setup(ctx);
+        self
+    }
+
+    fn first_frame_setup(&mut self, ctx: &egui::Context) {
+        set_repaint_context(ctx);
+        egui_extras::install_image_loaders(ctx);
+
+        // Apply user UI scale on top of system DPI
+        ctx.set_zoom_factor(self.state.persistent_settings.ui_scale);
+        ctx.options_mut(|o| o.zoom_with_keyboard = false);
+
         // Fonts of the system for other scripts are loaded once they are needed
         want_system_fonts_for_locale();
         // 介面是中文，一開始就要中文字型
         want_system_fonts_for_ime();
-        self.system_fonts = SystemFonts::NotLoaded(Box::new(fonts.clone()));
+        let mut fonts = Self::built_in_fonts();
+        if let SystemFonts::Loading(rx) = &self.system_fonts {
+            match rx.try_recv() {
+                Ok(ready) => {
+                    self.system_fonts = SystemFonts::Loaded;
+                    fonts = ready;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.system_fonts = SystemFonts::NotLoaded(Box::new(fonts.clone()));
+                }
+            }
+        } else {
+            self.system_fonts = SystemFonts::NotLoaded(Box::new(fonts.clone()));
+        }
 
         apply_theme(&mut self.state, ctx);
         self.last_system_theme = crate::settings::system_theme(ctx);
@@ -573,13 +669,8 @@ impl OculanteApp {
                     );
                     self.state.scrubber.wrap = self.state.persistent_settings.wrap_folder;
                 } else {
-                    let index = self
-                        .state
-                        .scrubber
-                        .entries
-                        .iter()
-                        .position(|p| p == path)
-                        .unwrap_or_default();
+                    let list = &self.state.scrubber;
+                    let index = current_or_find(&list.entries, list.index, path);
                     if index < self.state.scrubber.entries.len() {
                         self.state.scrubber.index = index;
                     }
@@ -702,13 +793,31 @@ impl OculanteApp {
         set_title(ctx, &mut self.state);
     }
 
-    fn process_messages(&mut self) {
+    /// 圖打不開：檔案真的不見了就從「最近開啟」拿掉；還停在這一張才清畫面，
+    /// 換圖後才到的舊錯誤不動現在的圖
+    fn load_failed(&mut self, load: usize, path: &std::path::Path, missing: bool, text: String) {
+        if missing {
+            self.state.volatile_settings.recent_images.retain(|p| p != path);
+        }
+        if load != self.state.player.current_load() {
+            return;
+        }
+        self.state.toasts.error(text);
+        self.state.current_image = None;
+        self.state.is_loaded = true;
+        self.animation = None;
+        self.failed_load = Some(load);
+    }
+
+    fn process_messages(&mut self, ctx: &egui::Context) {
         while let Ok(msg) = self.state.message_channel.1.try_recv() {
             match msg {
-                Message::LoadError(e) => {
-                    self.state.toasts.error(e);
-                    self.state.current_image = None;
-                    self.state.is_loaded = true;
+                Message::LoadError { load, path, missing, text } => {
+                    self.load_failed(load, &path, missing, text);
+                    if self.failed_load == Some(load) {
+                        // 標題不能還寫著上一張的檔名
+                        set_title(ctx, &mut self.state);
+                    }
                 }
                 Message::Info(m) => {
                     self.state
@@ -730,6 +839,67 @@ impl OculanteApp {
     }
 }
 
+/// Wheel events arrive before layout updates pointer_over_ui. Check the
+/// current position too, so moving onto a sidebar and scrolling in the
+/// same frame cannot also zoom or navigate the picture behind the panel.
+fn canvas_wheel_allowed(ctx: &egui::Context, state: &OculanteState) -> bool {
+    if state.pointer_over_ui || state.window_was_open || window_open(ctx, state)
+        || egui::Popup::is_any_open(ctx)
+    {
+        return false;
+    }
+    let pos = ctx.input(|i| i.pointer.hover_pos());
+    pos.is_none_or(|p| {
+        crate::image_editing::canvas_rect(ctx).contains(p)
+            && ctx.layer_id_at(p).is_none_or(|layer| layer.order == egui::Order::Background)
+    })
+}
+
+fn reset_to_canvas(ctx: &egui::Context, state: &mut OculanteState, canvas_rect: egui::Rect) {
+    // Reset image to fit window
+    if state.reset_image
+        && let Some(current_image) = &state.current_image
+    {
+        // the area the bar and the panels leave, as in 0.9.6: fitted to the whole
+        // window, the image went under them
+        let draw_area = canvas_rect;
+        let window_size = Vector2::new(draw_area.width(), draw_area.height());
+        // 轉向、裁切過的圖，照畫面上的大小放
+        let (w, h) = state.image_geometry.dimensions;
+        let img_size = if w > 0 && h > 0 {
+            Vector2::new(w as f32, h as f32)
+        } else {
+            current_image.size_vec()
+        };
+        let scaled_to_fit = window_size.component_div(&img_size).amin();
+        state.image_geometry.scale = if state.persistent_settings.auto_scale {
+            scaled_to_fit
+        } else {
+            scaled_to_fit.min(1.0)
+        };
+        // Align the edited size to the same canvas as subsequent zooms.
+        center_image(state, canvas_rect);
+        state.reset_image = false;
+        ctx.request_repaint();
+    }
+}
+
+const FILE_CHECK: Duration = Duration::from_millis(800);
+
+fn watch_deadline(windows: bool, active: bool, elapsed: Duration) -> Option<Duration> {
+    (windows && active).then(|| FILE_CHECK.saturating_sub(elapsed))
+}
+
+#[test]
+fn static_view_wakes_for_file_changes_without_polling_every_frame() {
+    assert_eq!(watch_deadline(true, true, Duration::ZERO), Some(FILE_CHECK));
+    assert_eq!(watch_deadline(true, true, Duration::from_millis(600)), Some(Duration::from_millis(200)));
+    assert_eq!(watch_deadline(true, true, FILE_CHECK), Some(Duration::ZERO));
+    assert_eq!(watch_deadline(true, true, Duration::MAX), Some(Duration::ZERO));
+    assert_eq!(watch_deadline(true, false, Duration::ZERO), None);
+    assert_eq!(watch_deadline(false, true, Duration::ZERO), None);
+}
+
 impl eframe::App for OculanteApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx_owned = ui.ctx().clone();
@@ -739,11 +909,6 @@ impl eframe::App for OculanteApp {
         // Initialize on first frame
         if self.first_frame {
             self.first_frame_setup(ctx);
-            if let Some(gl) = frame.gl() {
-                let renderer = GlowRenderer::new(gl);
-                debug!("Max texture size: {}", renderer.max_texture_size);
-                self.renderer = Some(renderer);
-            }
         } else if self.state.persistent_settings.theme == ColorTheme::System {
             let current_system_theme = crate::settings::system_theme(ctx);
             if current_system_theme != self.last_system_theme {
@@ -754,8 +919,9 @@ impl eframe::App for OculanteApp {
 
         self.update_system_fonts(ctx);
 
-        // The setting "Redraw every frame" turns off drawing on demand
-        if self.state.persistent_settings.force_redraw {
+        // The lightweight Windows UI no longer exposes the old debug switch.
+        // Ignore its saved value without overwriting it for older installations.
+        if !cfg!(windows) && self.state.persistent_settings.force_redraw {
             ctx.request_repaint();
         }
 
@@ -780,11 +946,18 @@ impl eframe::App for OculanteApp {
             }
         }
 
-        // Reload the image if its file changed on disk
-        if self.last_file_check.elapsed() > Duration::from_millis(800) {
-            self.last_file_check = Instant::now();
-            if let Some(path) = &self.state.current_path {
+        // Wake on the original file watch deadline, even if there is no input.
+        // Do not keep checking an empty window, or poll a minimized window.
+        let visible = ctx.input(|i| i.viewport().minimized != Some(true));
+        if let Some(path) = &self.state.current_path {
+            let active = !self.state.network_mode && visible;
+            let elapsed = self.last_file_check.elapsed();
+            if active && elapsed >= FILE_CHECK {
+                self.last_file_check = Instant::now();
                 self.state.player.check_modified(path);
+            }
+            if let Some(wait) = watch_deadline(cfg!(windows), active, self.last_file_check.elapsed()) {
+                ctx.request_repaint_after(wait);
             }
         }
 
@@ -804,11 +977,15 @@ impl eframe::App for OculanteApp {
         // Process channels
         self.process_load_channel();
         self.process_texture_channel(ctx);
-        self.process_messages();
+        self.process_messages(ctx);
+        let load_before_input = self.state.player.current_load();
 
         // 關閉圖片時播放中的動畫也停掉，不然下一格又把圖放回畫面
         if std::mem::take(&mut self.state.close_requested) {
             self.animation = None;
+            if self.state.current_path.is_none() && self.state.current_image.is_none() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("Oculante | {}", app_version())));
+            }
         }
 
         // Show the next frame of an animation when it is due, and come back for the one after
@@ -846,67 +1023,6 @@ impl eframe::App for OculanteApp {
             self.upload_area_to_glow(gl, area);
         }
 
-        // The numbers of the info panel are computed when it shows them, for what it
-        // shows: the image or the edited one. Not while it is closed and not for every
-        // frame of an animation. While an edit changes, one at a time and at most every
-        // INFO_INTERVAL, the last change always gets its numbers. Without edits the
-        // edited image is a copy of the image and has its numbers.
-        let edited = self.state.edit_state.changes_the_image();
-        let shown = (
-            self.state.image_version,
-            if edited { self.state.edit_version } else { 0 },
-        );
-        if self.state.persistent_settings.info_enabled
-            && let Some(original) = &self.state.current_image
-            && self
-                .info_requested
-                .is_none_or(|(version, _)| version != shown)
-        {
-            let same_image = |version: Option<InfoVersion>| version.is_some_and(|v| v.0 == shown.0);
-            let wait = self
-                .info_requested
-                .filter(|(version, _)| same_image(Some(*version)))
-                .map_or(Duration::ZERO, |(_, when)| {
-                    INFO_INTERVAL.saturating_sub(when.elapsed())
-                });
-            if same_image(self.info_running) {
-                // asked again when they arrive
-            } else if !wait.is_zero() {
-                ctx.request_repaint_after(wait);
-            } else {
-                let result = &self.state.edit_state.result_pixel_op;
-                let img = if edited && result.width() > 0 && self.animation.is_none() {
-                    Arc::new(result.clone())
-                } else {
-                    original.clone()
-                };
-                self.info_requested = Some((shown, Instant::now()));
-                self.info_running = Some(shown);
-                send_extended_info(
-                    img,
-                    self.state.current_path.clone(),
-                    self.state.image_metadata.as_ref(),
-                    shown,
-                    &self.state.extended_info_channel,
-                );
-            }
-        }
-        while let Ok((version, info)) = self.state.extended_info_channel.1.try_recv() {
-            if self.info_running == Some(version) {
-                self.info_running = None;
-            }
-            // numbers for an image that is no longer shown are dropped, those for an
-            // edit that changed since are the newest there are
-            if version.0 != self.state.image_version {
-                continue;
-            }
-            for value in info.exif.values() {
-                want_system_fonts_for(value);
-            }
-            self.state.image_metadata = Some(info);
-            ctx.request_repaint();
-        }
-
         // Mouse
         let pointer_pos = ctx.input(|i| i.pointer.hover_pos()).unwrap_or_default();
         let new_cursor = Vector2::new(pointer_pos.x, pointer_pos.y);
@@ -922,54 +1038,13 @@ impl eframe::App for OculanteApp {
             self.state.image_geometry.dimensions = dims;
         }
 
-        // Drag
-        let primary_down = ctx.input(|i| i.pointer.primary_down());
-        let middle_down = ctx.input(|i| i.pointer.button_down(egui::PointerButton::Middle));
-        let any_down = primary_down || middle_down;
-
-        // Track whether egui owned the pointer at press start.
-        // This persists for the entire press so that slider drags
-        // leaving the window don't turn into image pans.
-        if !any_down {
-            self.egui_started_press = false;
-            self.state.drag_enabled = false;
-        } else if !self.state.drag_enabled && !self.egui_started_press {
-            // Button just went down — check who owns it. While annotating, the middle
-            // button still moves the image.
-            let annotating_pan =
-                middle_down && !primary_down && self.state.edit_state.annotate.grab;
-            if ctx.egui_is_using_pointer()
-                || self.state.pointer_over_ui
-                || (self.state.mouse_grab && !annotating_pan)
-            {
-                self.egui_started_press = true;
-            }
-        }
-
-        if middle_down && !self.egui_started_press {
-            self.state.drag_enabled = true;
-            self.state.image_geometry.offset += self.state.mouse_delta;
-        } else if primary_down && !self.egui_started_press && !self.state.mouse_grab {
-            self.state.drag_enabled = true;
-        }
-        if self.state.drag_enabled && !self.state.mouse_grab {
-            self.state.image_geometry.offset += self.state.mouse_delta;
-        }
-
-        // Scroll zoom, Ctrl or Cmd and the wheel go through the images, a pinch on a
-        // trackpad zooms (on Windows it comes as Ctrl and the wheel), and so do two
-        // fingers on a touchscreen. On macOS, where the pinch works, two fingers on a
-        // trackpad move the image instead, unless the settings say they zoom as
-        // everywhere else. `trackpad_scrolled` keeps whether a trackpad or a wheel
-        // scrolled last there.
+        // Only editing controls own drags. Never translate the base image.
+        self.state.drag_enabled = false;
         let trackpad_pans =
             cfg!(target_os = "macos") && self.state.persistent_settings.trackpad_pans;
-        let pan = if cfg!(target_os = "macos") {
-            let pan = ctx.input(|i| trackpad_pan(&i.events, &mut self.trackpad_scrolled));
-            if trackpad_pans { pan } else { egui::Vec2::ZERO }
-        } else {
-            egui::Vec2::ZERO
-        };
+        if cfg!(target_os = "macos") {
+            let _ = ctx.input(|i| trackpad_pan(&i.events, &mut self.trackpad_scrolled));
+        }
         // On macOS a wheel zooms by its events, at most a notch each, see `wheel_notches`
         let wheel_notches = if cfg!(target_os = "macos") {
             let line = ctx.options(|o| o.input_options.line_scroll_speed);
@@ -986,13 +1061,12 @@ impl eframe::App for OculanteApp {
         let wheel_pinch = cfg!(target_os = "windows").then_some(&mut self.wheel_pinch);
         let (browse, pinch) = ctx.input(|i| browse_and_pinch(&i.events, i.time, wheel_pinch));
         let pinch = pinch * ctx.input(touch_zoom);
-        if !self.state.pointer_over_ui {
+        if canvas_wheel_allowed(ctx, &self.state) {
             match browse {
                 1 => next_image(&mut self.state),
                 -1 => prev_image(&mut self.state),
                 _ => {}
             }
-            self.state.image_geometry.offset += Vector2::new(pan.x, pan.y);
             if scroll_delta != 0.0 {
                 let delta = scroll_zoom(
                     scroll_delta,
@@ -1029,6 +1103,9 @@ impl eframe::App for OculanteApp {
                 }
             }
         });
+
+        // Use the previous canvas for hit testing before this frame lays out its panels.
+        center_image(&mut self.state, crate::image_editing::canvas_rect(ctx));
 
         // Cursor relative
         if self.state.persistent_settings.info_enabled || self.state.edit_state.painting {
@@ -1077,17 +1154,43 @@ impl eframe::App for OculanteApp {
         // File browser
         #[cfg(not(feature = "file_open"))]
         {
-            if crate::ui::is_popup_open(ctx, Id::new(crate::ui::window_id::OPEN)) {
+            let open = Id::new(crate::ui::window_id::OPEN);
+            let hint = Id::new("visible_still");
+            if crate::ui::is_popup_open(ctx, open) {
+                ctx.data_mut(|d| d.remove::<(std::path::PathBuf, bool)>(hint));
+                let mut selected = false;
                 crate::filebrowser::browse_modal(
                     false,
                     SUPPORTED_EXTENSIONS,
                     &mut state.volatile_settings,
                     |p| {
+                        selected = true;
                         let _ = state.load_channel.0.clone().send(p.to_path_buf());
+                        ctx.request_repaint();
                     },
                     ctx,
-                    Id::new(crate::ui::window_id::OPEN),
+                    open,
                 );
+                if selected {
+                    // The load channel will claim the prepared still next frame.
+                    self.open_hint = None;
+                } else {
+                    let next = ctx.data(|d| d.get_temp::<(std::path::PathBuf, bool)>(hint))
+                        .filter(|(_, over)| *over || state.current_image.is_none())
+                        .filter(|_| crate::ui::is_popup_open(ctx, open)
+                            && !state.network_mode && !state.persistent_settings.edit_enabled
+                            && (state.is_loaded || state.current_path.is_none()))
+                        .map(|(p, _)| p);
+                    if self.open_hint != next {
+                        state.player.cache.ahead.cancel();
+                        if let Some(p) = &next {
+                            state.player.plan_neighbour(p);
+                        }
+                        self.open_hint = next;
+                    }
+                }
+            } else if self.open_hint.take().is_some() {
+                state.player.cache.ahead.cancel();
             }
         }
 
@@ -1162,16 +1265,28 @@ impl eframe::App for OculanteApp {
             && !state.persistent_settings.zen_mode
             && state.current_image.is_some()
         {
-            let (_bbox_tl, _bbox_br) = info_ui(
-                ui,
-                state,
-                self.renderer.as_ref(),
-                &self.image_tiles,
-                self.image_format,
-            );
+            info_ui(ui, state);
         }
 
         let canvas_rect = ui.available_rect_before_wrap();
+        // A fitted photo should stay fully visible when the side panels open or close.
+        // A viewer who chose a particular zoom keeps that magnification.
+        let previous = crate::image_editing::canvas_rect(ctx);
+        let panels = (state.persistent_settings.edit_enabled, state.persistent_settings.info_enabled);
+        let toggled = ctx.data_mut(|d| {
+            let id = egui::Id::new("viewer_panels");
+            let before = d.get_temp::<(bool, bool)>(id);
+            d.insert_temp(id, panels);
+            before.is_some_and(|last| last != panels)
+        });
+        let g = &state.image_geometry;
+        if previous.height() == canvas_rect.height() && previous.width() != canvas_rect.width()
+            && previous.is_finite() && canvas_rect.is_positive()
+            && was_fitted(previous, g.dimensions, g.scale, state.persistent_settings.auto_scale)
+            && toggled
+        {
+            state.reset_image = true;
+        }
         // Tools that draw over the image from inside a panel clip to this
         ctx.data_mut(|data| {
             data.insert_temp(Id::new(crate::image_editing::CANVAS_RECT), canvas_rect)
@@ -1192,34 +1307,7 @@ impl eframe::App for OculanteApp {
         // out of the input, see `crate::ui::annotate::canvas_ui`: the other shortcuts still work.
         state.key_grab = ctx.egui_wants_keyboard_input();
 
-        // Reset image to fit window
-        if state.reset_image
-            && let Some(current_image) = &state.current_image
-        {
-            // the area the bar and the panels leave, as in 0.9.6: fitted to the whole
-            // window, the image went under them
-            let draw_area = canvas_rect;
-            let window_size = Vector2::new(draw_area.width(), draw_area.height());
-            // 轉向、裁切過的圖，照畫面上的大小放
-            let (w, h) = state.image_geometry.dimensions;
-            let img_size = if w > 0 && h > 0 {
-                Vector2::new(w as f32, h as f32)
-            } else {
-                current_image.size_vec()
-            };
-            let scaled_to_fit = window_size.component_div(&img_size).amin();
-            state.image_geometry.scale = if state.persistent_settings.auto_scale {
-                scaled_to_fit
-            } else {
-                scaled_to_fit.min(1.0)
-            };
-            state.image_geometry.offset =
-                window_size / 2.0 - (img_size * state.image_geometry.scale) / 2.0;
-            state.image_geometry.offset.x += draw_area.left();
-            state.image_geometry.offset.y += draw_area.top();
-            state.reset_image = false;
-            ctx.request_repaint();
-        }
+        reset_to_canvas(ctx, state, canvas_rect);
 
         // Settings (last — blocks keyboard for hotkey assignment)
         settings_ui(ctx, state);
@@ -1273,10 +1361,11 @@ impl eframe::App for OculanteApp {
                     egui::WindowLevel::Normal
                 }));
             }
-            if key_pressed(ctx, state, NextImage) {
+            let quick = quick_browse(ctx, state);
+            if key_pressed(ctx, state, NextImage) || quick > 0 {
                 next_image(state);
             }
-            if key_pressed(ctx, state, PreviousImage) {
+            if key_pressed(ctx, state, PreviousImage) || quick < 0 {
                 prev_image(state);
             }
             if key_pressed(ctx, state, FirstImage) {
@@ -1297,9 +1386,6 @@ impl eframe::App for OculanteApp {
                 && let Some(previous) = state.sequence().and_then(|s| s.current.checked_sub(1))
             {
                 state.load_item(previous);
-            }
-            if key_pressed(ctx, state, CompareNext) {
-                compare_next(state);
             }
             if key_pressed(ctx, state, ZoomActualSize) {
                 set_zoom(1.0, None, state);
@@ -1344,19 +1430,6 @@ impl eframe::App for OculanteApp {
                     state.image_geometry.scale += delta;
                 }
             }
-            let pan_delta = 40.;
-            if key_pressed(ctx, state, PanRight) {
-                state.image_geometry.offset.x -= pan_delta;
-            }
-            if key_pressed(ctx, state, PanLeft) {
-                state.image_geometry.offset.x += pan_delta;
-            }
-            if key_pressed(ctx, state, PanUp) {
-                state.image_geometry.offset.y += pan_delta;
-            }
-            if key_pressed(ctx, state, PanDown) {
-                state.image_geometry.offset.y -= pan_delta;
-            }
             if key_pressed(ctx, state, Copy)
                 && let Some(img) = effective_image(state)
             {
@@ -1379,6 +1452,7 @@ impl eframe::App for OculanteApp {
                             .image_sender
                             .send(crate::utils::Frame::new_still(img));
                         state.send_message_info("已貼上圖片");
+                        ctx.request_repaint();
                     }
                     Err(e) => state.send_message_err(&e.to_string()),
                 }
@@ -1419,10 +1493,48 @@ impl eframe::App for OculanteApp {
             }
         }
 
-        limit_offset(&mut self.state);
+        // Keyboard navigation happens after the regular texture pass. A ready
+        // still can use this frame without waiting for the next vsync. Keep the
+        // normal tagged channel, validation, saved edits and fit logic.
+        if self.state.player.current_load() != load_before_input
+            && self.state.player.ready_load
+            && !self.state.is_loaded
+            && !self.state.persistent_settings.edit_enabled
+            && !self.state.persistent_settings.info_enabled
+            && !self.state.settings_enabled
+            && !self.state.window_was_open
+            && !self.state.edit_state.simple.busy()
+            && !self.state.network_mode
+            && self.state.sequence().is_none()
+            && self.animation.is_none()
+            && let Some(gl) = frame.gl()
+        {
+            self.process_texture_channel(ctx);
+            if self.texture_dirty {
+                self.upload_image_to_glow(gl);
+                reset_to_canvas(ctx, &mut self.state, canvas_rect);
+                ctx.memory_mut(|m| m.data.remove::<f64>(Id::new("resize_aspect_ratio")));
+            }
+        }
+
+        // The final canvas excludes the top bar, editor and information panels.
+        center_image(&mut self.state, canvas_rect);
+        // Layout and the fixed zoom anchor must agree before hit testing, even on the first frame.
+        let state = &mut self.state;
+        if state.edit_state.simple.cropping && state.persistent_settings.edit_enabled
+            && !state.settings_enabled && !state.persistent_settings.zen_mode
+            && !state.persistent_settings.advanced_edit && state.current_image.is_some()
+        {
+            let blocked = state.window_was_open || window_open(ctx, state) || egui::Popup::is_any_open(ctx);
+            crate::ui::simple_edit::crop_canvas(
+                ctx, &mut state.edit_state.simple, &state.image_geometry, blocked,
+                &mut state.edit_state.block_panning,
+            );
+        }
 
         // 關閉圖片後，畫面上的圖也拿掉，留一句怎麼開圖
-        if self.state.current_image.is_none() && self.state.current_path.is_none() {
+        let failed = self.failed_load == Some(self.state.player.current_load());
+        if self.state.current_image.is_none() && (self.state.current_path.is_none() || failed) {
             if !self.image_tiles.is_empty()
                 && let (Some(gl), Some(renderer)) = (frame.gl(), &self.renderer)
             {
@@ -1436,7 +1548,7 @@ impl eframe::App for OculanteApp {
             painter.text(
                 ctx.content_rect().center(),
                 egui::Align2::CENTER_CENTER,
-                "把圖片拖進視窗，或按右上角的資料夾圖示開啟",
+                if failed { "這張圖打不開" } else { "拖入圖片，或按右上方的「開啟」" },
                 egui::FontId::proportional(16.),
                 crate::ui::GRAY,
             );
@@ -1570,10 +1682,7 @@ impl eframe::App for OculanteApp {
                         .with_clip_rect(crate::image_editing::canvas_rect(ui.ctx()))
                         .extend(overlay);
                 }
-                // over the image and below windows, like the top bar it goes in zen mode
-                if !self.state.persistent_settings.zen_mode {
-                    channel_notice(ui, &self.state);
-                }
+
             });
 
         // Automatically hide cursor after a period of inactivity in zen mode
@@ -1594,11 +1703,32 @@ impl eframe::App for OculanteApp {
         if self.state.network_mode {
             ctx.request_repaint();
         }
+        let mut next_upload = None;
         if self.state.new_image_loaded {
             self.state.new_image_loaded = false;
+            if self.state.is_loaded
+                && self.state.shown_path == self.state.current_path
+                && self.animation.is_none()
+                && !self.state.animated
+                && !self.last_frame_was_compared_image
+                && !self.state.network_mode
+                && !self.state.persistent_settings.edit_enabled
+                && self.state.sequence().is_none()
+                && let Some(shown) = &self.state.shown_path
+                && let Some(path) = crate::look_ahead::neighbour(&self.state.scrubber, shown)
+            {
+                if cfg!(windows) {
+                    self.state.player.cache.reserve_neighbour(shown, &path);
+                }
+                self.state.player.plan_neighbour(&path);
+                next_upload = Some(path);
+            }
         }
 
         self.upload_changed_areas(ctx, frame);
+        if cfg!(windows) {
+            self.idle_upload(ctx, frame, next_upload);
+        }
 
         // Save window geometry into volatile settings for persistence. The window opens
         // with the size inside its frame, Wayland tells no position. Minimized or in full
@@ -1717,6 +1847,7 @@ impl OculanteApp {
         if let (Some(gl), Some(renderer)) = (gl, self.renderer.take()) {
             let tiles = std::mem::take(&mut self.image_tiles);
             renderer.delete_tiles(gl, tiles);
+            self.stage.clear(gl, &renderer);
             renderer.destroy(gl);
         }
         info!("Saving settings on exit");
@@ -1725,19 +1856,176 @@ impl OculanteApp {
     }
 }
 
-/// Keep the image from being moved out of the window completely
-fn limit_offset(state: &mut OculanteState) {
-    let geometry = &mut state.image_geometry;
-    let scaled_width = geometry.dimensions.0 as f32 * geometry.scale;
-    let scaled_height = geometry.dimensions.1 as f32 * geometry.scale;
-    geometry.offset.x = geometry
-        .offset
-        .x
-        .min(state.window_size.x)
-        .max(-scaled_width);
-    geometry.offset.y = geometry
-        .offset
-        .y
-        .min(state.window_size.y)
-        .max(-scaled_height);
+/// Screen coordinates are egui points. The renderer handles final pixel alignment.
+fn centered(area: egui::Rect, dims: (u32, u32), scale: f32) -> Option<Vector2<f32>> {
+    let (w, h) = dims;
+    if w == 0 || h == 0 || !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    if !area.is_finite() || !area.is_positive() {
+        return None;
+    }
+    let (sw, sh) = (w as f32 * scale, h as f32 * scale);
+    if !sw.is_finite() || !sh.is_finite() {
+        return None;
+    }
+    let c = area.center();
+    let result = Vector2::new(c.x - sw * 0.5, c.y - sh * 0.5);
+    result.iter().all(|v| v.is_finite()).then_some(result)
+}
+
+fn center_image(state: &mut OculanteState, canvas: egui::Rect) {
+    let g = &mut state.image_geometry;
+    if let Some(pos) = centered(canvas, g.dimensions, g.scale) {
+        g.offset = pos;
+    }
+}
+
+#[cfg(test)]
+mod fixed_canvas_tests {
+    use super::centered;
+    use egui::{Rect, pos2, vec2};
+    use nalgebra::Vector2;
+    #[test]
+    fn anchors_in_available_canvas_with_sidebar_and_top_bar() {
+        let r = Rect::from_min_size(pos2(260., 40.), vec2(800., 600.));
+        assert_eq!(centered(r, (200, 400), 1.), Some(Vector2::new(560., 140.)));
+        assert_eq!(centered(r, (200, 400), 2.), Some(Vector2::new(460., -60.)));
+        assert_eq!(centered(r, (400, 200), 2.), Some(Vector2::new(260., 140.)));
+    }
+    #[test]
+    fn changing_window_or_zoom_keeps_same_visual_center() {
+        for w in [300., 601., 1299.] {
+            let r = Rect::from_min_size(pos2(12., 36.), vec2(w, 501.));
+            for z in [0.001, 0.25, 1., 2.5, 40.] {
+                let xy = centered(r, (1101, 1563), z).unwrap();
+                assert!((xy.x + 550.5 * z - r.center().x).abs() < 0.003);
+                assert!((xy.y + 781.5 * z - r.center().y).abs() < 0.003);
+            }
+        }
+    }
+    #[test]
+    fn invalid_canvas_and_initial_frames_cannot_poison_geometry() {
+        let r = Rect::from_min_size(pos2(0., 0.), vec2(1., 1.));
+        for area in [Rect::EVERYTHING, Rect::NOTHING, Rect::ZERO] {
+            assert_eq!(centered(area, (1, 1), 1.), None);
+        }
+        for s in [0., -1., f32::NAN, f32::INFINITY, f32::MAX] {
+            assert_eq!(centered(r, (2, 2), s), None);
+        }
+        assert_eq!(centered(r, (0, 6), 1.), None);
+    }
+}
+
+/// next/prev already updated the cursor. Keep the old fallback for external opens.
+fn current_or_find(entries: &[std::path::PathBuf], at: usize, path: &std::path::Path) -> usize {
+    if entries.get(at).is_some_and(|p| p.as_path() == path) {
+        return at;
+    }
+    entries.iter().position(|p| p.as_path() == path).unwrap_or_default()
+}
+
+/// Extra keys are available only in the viewer and never shadow an assigned key.
+fn quick_browse(ctx: &egui::Context, s: &OculanteState) -> i8 {
+    if s.scrubber.len() < 2 || s.persistent_settings.edit_enabled || s.window_was_open
+        || s.settings_enabled || s.edit_state.simple.busy() || s.key_grab || s.edit_state.annotate.grab
+        || egui::Popup::is_any_open(ctx) || ctx.egui_is_using_pointer() || ctx.egui_wants_keyboard_input()
+    {
+        return 0;
+    }
+    ctx.input(|i| {
+        if !i.modifiers.is_none() { return 0; }
+        let free = |key| i.key_pressed(key) && !s.persistent_settings.shortcuts.values()
+            .any(|shortcut| shortcut.modifiers.is_none() && shortcut.keys.contains(&key));
+        if free(egui::Key::PageDown) || free(egui::Key::Space)
+            || (!s.pointer_over_ui && i.pointer.button_pressed(egui::PointerButton::Extra2)) {
+            1
+        } else if free(egui::Key::PageUp)
+            || (!s.pointer_over_ui && i.pointer.button_pressed(egui::PointerButton::Extra1)) {
+            -1
+        } else { 0 }
+    })
+}
+
+#[test]
+fn navigation_hint_falls_back_after_resort_or_external_open() {
+    use std::path::{Path, PathBuf};
+    let list = [PathBuf::from("a.jpg"), PathBuf::from("b.jpg")];
+    assert_eq!(current_or_find(&list, 1, &list[1]), 1);
+    assert_eq!(current_or_find(&list, 1, &list[0]), 0);
+    assert_eq!(current_or_find(&list, 400, &list[1]), 1);
+    assert_eq!(current_or_find(&list, 1, Path::new("gone")), 0);
+    assert_eq!(current_or_find(&[], 8, &list[1]), 0);
+}
+
+fn was_fitted(area: egui::Rect, dims: (u32, u32), scale: f32, enlarge: bool) -> bool {
+    if dims.0 == 0 || dims.1 == 0 || !area.is_positive() || !area.is_finite() {
+        return false;
+    }
+    let fit = (area.width() / dims.0 as f32).min(area.height() / dims.1 as f32);
+    let expected = if enlarge { fit } else { fit.min(1.) };
+    (expected - scale).abs() <= expected * 0.0001
+}
+
+#[test]
+fn panel_fit_keeps_manual_zoom_and_recognizes_auto_fit() {
+    let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400., 900.));
+    assert!(was_fitted(area, (1000, 750), 1.2, true));
+    assert!(was_fitted(area, (1000, 750), 1., false));
+    assert!(!was_fitted(area, (1000, 750), 2.5, true));
+    assert!(!was_fitted(area, (0, 0), 1., true));
+}
+
+#[test]
+fn old_viewer_preferences_open_in_full_color_with_quick_editor() {
+    let mut state = OculanteState::default();
+    state.persistent_settings.advanced_edit = true;
+    state.persistent_settings.current_channel = ColorChannel::Red;
+    let app = OculanteApp::new(state);
+    assert!(!app.state.persistent_settings.advanced_edit);
+    assert_eq!(app.state.persistent_settings.current_channel, ColorChannel::Rgba);
+}
+
+#[test]
+fn preferences_and_picker_do_not_scroll_the_photo_underneath() {
+    let ctx = egui::Context::default();
+    let mut state = OculanteState::default();
+    state.pointer_over_ui = false;
+    state.window_was_open = false;
+    state.settings_enabled = false;
+    assert!(canvas_wheel_allowed(&ctx, &state));
+    state.settings_enabled = true;
+    assert!(!canvas_wheel_allowed(&ctx, &state));
+    state.settings_enabled = false;
+    state.window_was_open = true;
+    assert!(!canvas_wheel_allowed(&ctx, &state));
+    state.window_was_open = false;
+    let picker = egui::Id::new(crate::ui::window_id::OPEN);
+    crate::ui::open_popup(&ctx, picker);
+    assert!(!canvas_wheel_allowed(&ctx, &state));
+    crate::ui::close_popup(&ctx, picker);
+    assert!(canvas_wheel_allowed(&ctx, &state));
+    state.pointer_over_ui = true;
+    assert!(!canvas_wheel_allowed(&ctx, &state));
+}
+
+#[test]
+fn late_load_error_keeps_the_current_image() {
+    let gone = std::path::PathBuf::from("gone.jpg");
+    let kept = std::path::PathBuf::from("offline.jpg");
+    let mut state = OculanteState::default();
+    state.current_image = Some(Arc::new(DynamicImage::new_rgba8(2, 2)));
+    state.volatile_settings.recent_images = [gone.clone(), kept.clone()].into();
+    let mut app = OculanteApp::new(state);
+    let load = app.state.player.current_load();
+
+    app.load_failed(load + 1, &gone, true, "old".into());
+    assert!(app.state.current_image.is_some());
+    assert_eq!(app.failed_load, None);
+    assert_eq!(app.state.volatile_settings.recent_images, [kept.clone()]);
+
+    app.load_failed(load, &kept, false, "now".into());
+    assert!(app.state.current_image.is_none());
+    assert_eq!(app.failed_load, Some(load));
+    assert_eq!(app.state.volatile_settings.recent_images, [kept]);
 }

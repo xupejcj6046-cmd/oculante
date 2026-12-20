@@ -7,6 +7,7 @@ pub(crate) mod desktop_theme;
 pub(crate) mod glow_renderer;
 pub mod image_editing;
 pub mod image_loader;
+mod look_ahead;
 pub(crate) mod ktx2_loader;
 pub(crate) mod settings;
 pub(crate) mod shortcuts;
@@ -36,6 +37,8 @@ pub(crate) mod toasts;
 pub(crate) mod tone;
 pub(crate) mod ui;
 pub mod window_config;
+#[cfg(windows)]
+pub(crate) mod windows_associations;
 
 // mod events;
 #[cfg(target_os = "macos")]

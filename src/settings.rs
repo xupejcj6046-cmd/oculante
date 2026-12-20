@@ -158,7 +158,7 @@ impl PersistentSettings {
         debug!("Loaded persistent settings: {}", config_path.display());
 
         Ok(serde_json::from_reader::<_, PersistentSettings>(
-            File::open(config_path)?,
+            std::io::BufReader::new(File::open(config_path)?),
         )?)
     }
 
@@ -215,19 +215,10 @@ impl VolatileSettings {
             // migrate old config
             ?;
 
-        let s = serde_json::from_reader::<_, VolatileSettings>(File::open(config_path)?)?;
+        let file = std::io::BufReader::new(File::open(config_path)?);
+        let s = serde_json::from_reader::<_, VolatileSettings>(file)?;
         info!("Loaded volatile settings.");
         Ok(s)
-    }
-
-    // Remove any entries from recent images that no longer exist on startup
-    pub fn remove_missing_recents(&mut self) {
-        let before = self.recent_images.len();
-        self.recent_images.retain(|p| p.exists());
-        let removed = before - self.recent_images.len();
-        if removed > 0 {
-            debug!("Removed {removed} recent image(s) that can no longer be found");
-        }
     }
 
     pub fn save_blocking(&self) -> Result<()> {

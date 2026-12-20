@@ -419,11 +419,12 @@ fn decode_item(
             let contents = std::fs::read(&img_location)?;
             let decoder = image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(&contents))?;
             if !decoder.has_animation() {
-                //force this to webp
-                let img = decode_without_limits(ImageReader::with_format(
-                    std::io::Cursor::new(contents),
-                    image::ImageFormat::WebP,
-                ))?;
+                #[cfg(windows)]
+                if let Some(img) = webp_rgb(&contents, &decoder) {
+                    _ = sender.send(Frame::new_still(img));
+                    return Ok(receiver);
+                }
+                let img = DynamicImage::from_decoder(decoder)?;
                 _ = sender.send(Frame::new_still(img));
                 return Ok(receiver);
             }
@@ -1700,5 +1701,102 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// Only use the native decoder for bounded, opaque still images. The Rust
+/// decoder remains authoritative for animation, alpha, metadata and fallback.
+#[cfg(windows)]
+fn webp_rgb(bytes: &[u8], decoder: &impl ImageDecoder) -> Option<DynamicImage> {
+    if decoder.color_type() != image::ColorType::Rgb8 {
+        return None;
+    }
+    let (w, h) = decoder.dimensions();
+    let pixels = (w as usize).checked_mul(h as usize)?;
+    if !(256 * 1024..=48 * 1024 * 1024).contains(&pixels) {
+        return None;
+    }
+    let mut width = 0;
+    let mut height = 0;
+    // SAFETY: both outputs are local, live integers and the input slice is
+    // valid for the entire synchronous call.
+    if unsafe { libwebp_sys::WebPGetInfo(bytes.as_ptr(), bytes.len(), &mut width, &mut height) }
+        == 0
+        || (width as u32, height as u32) != (w, h)
+    {
+        return None;
+    }
+    let len = pixels.checked_mul(3)?;
+    let stride = width.checked_mul(3)?;
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len).ok()?;
+    buf.resize(len, 0);
+    // SAFETY: dimensions were validated independently. The output owns
+    // exactly height rows of stride bytes and cannot overlap the input.
+    let ptr = unsafe {
+        libwebp_sys::WebPDecodeRGBInto(bytes.as_ptr(), bytes.len(), buf.as_mut_ptr(), len, stride)
+    };
+    if ptr != buf.as_mut_ptr() {
+        return None;
+    }
+    RgbImage::from_raw(w, h, buf).map(DynamicImage::ImageRgb8)
+}
+
+#[cfg(all(windows, test))]
+mod still_webp_tests {
+    use super::*;
+    use std::io::Cursor;
+    fn encode(alpha: bool, size: u32) -> Vec<u8> {
+        let picture = if alpha {
+            DynamicImage::ImageRgba8(RgbaImage::from_fn(size, size, |x, y| {
+                image::Rgba([x as u8, y as u8, 44, (x ^ y) as u8])
+            }))
+        } else {
+            DynamicImage::ImageRgb8(RgbImage::from_fn(size, size, |x, y| {
+                image::Rgb([x as u8, y as u8, (x ^ y) as u8])
+            }))
+        };
+        let mut sink = Cursor::new(Vec::new());
+        picture
+            .write_to(&mut sink, image::ImageFormat::WebP)
+            .unwrap();
+        sink.into_inner()
+    }
+    #[test]
+    fn lossless_matches_original_decoder() {
+        let bytes = encode(false, 515);
+        let d = image::codecs::webp::WebPDecoder::new(Cursor::new(&bytes)).unwrap();
+        assert!(!d.has_animation());
+        let native = webp_rgb(&bytes, &d).expect("native WebP");
+        let original = DynamicImage::from_decoder(d).unwrap();
+        assert_eq!(original.color(), native.color());
+        assert_eq!(
+            (original.width(), original.height()),
+            (native.width(), native.height())
+        );
+        assert!(original.as_bytes() == native.as_bytes());
+    }
+    #[test]
+    fn skips_alpha_and_small_images() {
+        for (alpha, size) in [(true, 515), (false, 80)] {
+            let bytes = encode(alpha, size);
+            let d = image::codecs::webp::WebPDecoder::new(Cursor::new(&bytes)).unwrap();
+            assert!(webp_rgb(&bytes, &d).is_none());
+            let img = DynamicImage::from_decoder(d).unwrap();
+            assert_eq!(img.color().has_alpha(), alpha);
+            if alpha {
+                assert_eq!(
+                    img.as_rgba8().unwrap().get_pixel(17, 72).0,
+                    [17, 72, 44, 17 ^ 72]
+                );
+            }
+        }
+    }
+    #[test]
+    fn skips_broken_or_mismatched_source() {
+        let bytes = encode(false, 512);
+        let d = image::codecs::webp::WebPDecoder::new(Cursor::new(&bytes)).unwrap();
+        assert!(webp_rgb(&bytes[..15], &d).is_none());
+        assert!(webp_rgb(&encode(false, 513), &d).is_none());
     }
 }

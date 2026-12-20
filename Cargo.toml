@@ -47,7 +47,6 @@ egui_glow = "0.36"
 glow = "0.17"
 # === EGUI
 egui = { version = "0.36", features = ["serde"] }
-egui_plot = "0.37"
 egui_extras = { version = "0.36", features = ["image", "file"] }
 
 # === IMAGE FORMATS
@@ -94,8 +93,6 @@ gif-dispose = "6.0"
 # === FILTER CRATES
 palette = "0.7"
 lutgen = "0.15"
-quantette = { version = "0.6", features = ["threads"] }
-ase-swatch = "0.1.0"
 libblur = "0.24"
 imageproc = { version = "0.27", features = ["rayon"] }
 evalexpr = "13"
@@ -255,3 +252,7 @@ harness = false
 # to the end of the file. Lightroom writes its AVIF exports like that. Fixed in
 # kornelski/avif-parse#4, remove this once a release contains it.
 avif-parse = { git = "https://github.com/woelper/avif-parse", rev = "616d71b0597707e658d382f76bbf93961d4c411e" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Registry", "Win32_UI_Shell"] }
+libwebp-sys2 = { version = "0.1.11", features = ["static"] }

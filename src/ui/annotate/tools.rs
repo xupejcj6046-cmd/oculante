@@ -22,6 +22,7 @@ pub enum Tool {
 
 impl Tool {
     /// Those that draw, a tile each
+    #[cfg(test)]
     pub(super) const ALL: [Tool; 10] = [
         Tool::Arrow,
         Tool::Frame,

@@ -41,7 +41,14 @@ pub enum Message {
     Info(String),
     Warning(String),
     Error(String),
-    LoadError(String),
+    LoadError {
+        /// 第幾次載入
+        load: usize,
+        path: PathBuf,
+        /// 資料夾還在、檔案不見了。整個磁碟離線不算
+        missing: bool,
+        text: String,
+    },
     Saved(PathBuf),
 }
 
@@ -217,8 +224,8 @@ impl Default for OculanteState {
     fn default() -> OculanteState {
         let persistent_settings = PersistentSettings::load().unwrap_or_default();
 
-        let mut volatile_settings = VolatileSettings::load().unwrap_or_default();
-        volatile_settings.remove_missing_recents();
+        // A recent file may be on an offline drive. Never probe it or discard it at startup.
+        let volatile_settings = VolatileSettings::load().unwrap_or_default();
 
         let tx_channel = mpsc::channel();
         let msg_channel = mpsc::channel();
@@ -239,7 +246,7 @@ impl Default for OculanteState {
             sampled_color: [0., 0., 0., 0.],
             player: Player::new(
                 tx_channel.0.clone(),
-                20,
+                persistent_settings.max_cache,
                 msg_channel.0.clone(),
                 persistent_settings.decoders,
             ),
@@ -264,7 +271,7 @@ impl Default for OculanteState {
             key_grab: Default::default(),
             edit_state: Default::default(),
             pointer_over_ui: Default::default(),
-            persistent_settings: PersistentSettings::load().unwrap_or_default(),
+            persistent_settings,
             volatile_settings,
             always_on_top: Default::default(),
             network_mode: Default::default(),

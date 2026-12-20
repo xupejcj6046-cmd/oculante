@@ -336,6 +336,7 @@ pub struct Player {
     pub stop_sender: Sender<()>,
     pub message_sender: Sender<Message>,
     pub cache: Cache,
+    pub(crate) ready_load: bool,
     watcher: HashMap<PathBuf, SystemTime>,
     decoder_opts: DecoderSettings,
     /// Counts the loads, so a thread can tell that a newer load overtook it
@@ -356,6 +357,7 @@ impl Player {
             stop_sender,
             message_sender,
             cache: Cache::new(cache_size),
+            ready_load: false,
             watcher: Default::default(),
             decoder_opts,
             loads: Default::default(),
@@ -364,6 +366,7 @@ impl Player {
 
     // Updates decoder settings for subsequently loaded images. To apply to images that are already loaded, clear cache and reload.
     pub fn set_decoder_opts(&mut self, decoder_opts: DecoderSettings) {
+        self.cache.ahead.cancel();
         self.decoder_opts = decoder_opts;
     }
 
@@ -392,6 +395,14 @@ impl Player {
         forced_frame_source: Option<Frame>,
     ) {
         debug!("Stopping player on load");
+        self.ready_load = false;
+        use crate::look_ahead::Claim;
+        let cached = self.cache.get(img_location, item);
+        let ahead = if cached.is_none() && item == 0 && forced_frame_source.is_none() {
+            self.cache.ahead.claim(img_location, self.decoder_opts, self.cache.spare_bytes())
+        } else {
+            None
+        };
         self.stop();
         let (stop_sender, stop_receiver): (Sender<()>, Receiver<()>) = mpsc::channel();
         self.stop_sender = stop_sender;
@@ -403,7 +414,16 @@ impl Player {
             frame: Box::new(frame),
         };
 
-        if let Some(cached_image) = self.cache.get(img_location, item) {
+        let (hit, pending) = match ahead {
+            Some(Claim::Ready(img, modified)) => {
+                self.watcher.insert(img_location.to_owned(), modified);
+                (Some(img), None)
+            }
+            Some(Claim::Loading(pending)) => (None, Some(pending)),
+            None => (cached, None),
+        };
+        if let Some(cached_image) = hit {
+            self.ready_load = item == 0 && forced_frame_source.is_none();
             debug!("Cache hit for {} ({item})", img_location.display());
 
             let frame = Frame::new_still(cached_image);
@@ -418,7 +438,8 @@ impl Player {
 
         debug!("Image not in cache.");
 
-        send_image_threaded(
+        send_with_prediction(
+            pending,
             img_location,
             item,
             load,
@@ -454,6 +475,13 @@ impl Player {
             self.image_sender.clone(),
             path.to_owned(),
         );
+        // No I/O is needed for formats that the loader always counts as one item.
+        // The load sequence was advanced above, even on cache hits.
+        if single_item(&path) {
+            _ = sender.send(Frame::Item { path, item, count: 1 });
+            request_repaint();
+            return;
+        }
         thread::spawn(move || {
             let count = crate::image_loader::image_count(&path);
             if loads.load(Ordering::Relaxed) == load {
@@ -463,7 +491,14 @@ impl Player {
         });
     }
 
+    pub(crate) fn plan_neighbour(&self, path: &Path) {
+        if self.cache.get(path, 0).is_none() {
+            self.cache.ahead.plan(path, self.decoder_opts, self.cache.spare_bytes());
+        }
+    }
+
     pub fn stop(&self) {
+        self.cache.ahead.cancel();
         _ = self.stop_sender.send(());
     }
 
@@ -499,6 +534,21 @@ pub fn send_image_threaded(
     forced_frame_source: Option<Frame>,
     decoder_opts: DecoderSettings,
 ) {
+    send_with_prediction(None, img_location, item, load, image_sender, message_sender,
+        stop_receiver, forced_frame_source, decoder_opts);
+}
+
+fn send_with_prediction(
+    pending: Option<crate::look_ahead::Pending>,
+    img_location: &Path,
+    item: usize,
+    load: usize,
+    image_sender: Sender<Frame>,
+    message_sender: Sender<Message>,
+    stop_receiver: Receiver<()>,
+    forced_frame_source: Option<Frame>,
+    decoder_opts: DecoderSettings,
+) {
     let loc = img_location.to_owned();
 
     let path = img_location.to_path_buf();
@@ -511,6 +561,18 @@ pub fn send_image_threaded(
             path: path.clone(),
         };
 
+        if let Some(task) = pending {
+            let image = task.receive(&path, decoder_opts);
+            if stop_receiver.try_recv().is_ok() {
+                return;
+            }
+            if let Some(image) = image {
+                // Already oriented and color managed by the original worker.
+                let _ = texture_sender.send(Frame::new_still(image));
+                request_repaint();
+                return;
+            }
+        }
         match open_image_item(&loc, item, Some(message_sender.clone()), Some(decoder_opts)) {
             Ok(frame_receiver) => {
                 debug!("Got a frame receiver from opening image");
@@ -569,11 +631,15 @@ pub fn send_image_threaded(
             }
             Err(e) => {
                 error!("{e}");
-                _ = message_sender.send(Message::LoadError(format!("{e}")));
-                _ = message_sender.send(Message::LoadError(format!(
-                    "Failed to load {}",
-                    path.display()
-                )));
+                // 在這條執行緒查，離線的網路磁碟才不會卡住介面
+                let missing = matches!(path.try_exists(), Ok(false))
+                    && path.parent().is_some_and(Path::is_dir);
+                _ = message_sender.send(Message::LoadError {
+                    load,
+                    missing,
+                    text: format!("無法開啟 {}\n{e}", path.display()),
+                    path,
+                });
                 request_repaint();
             }
         }
@@ -1957,4 +2023,49 @@ mod tests {
             assert_eq!(info.blue_histogram, histogram(2), "{layout:?}");
         }
     }
+}
+
+fn single_item(path: &std::path::Path) -> bool {
+    const EXT: [&str; 6] = ["jpg", "jpeg", "png", "webp", "bmp", "gif"];
+    path.extension().and_then(|e| e.to_str())
+        .is_some_and(|e| EXT.iter().any(|x| e.eq_ignore_ascii_case(x)))
+}
+
+#[test]
+fn quick_browse_keeps_container_counting_and_animation_handling() {
+    for name in ["a.JpG", "b.png", "c.gif", "d.WEBP", "e.bmp", "f.jpeg"] {
+        let path = std::path::Path::new(name);
+        assert!(single_item(path));
+        assert_eq!(crate::image_loader::image_count(path), 1);
+    }
+    for name in ["a.JPG.tif", "a.tiff", "f.ktx2", "a.HeIc", "b.hif", "a.dcm", "a.ima", "hidden"] {
+        assert!(!single_item(std::path::Path::new(name)));
+    }
+}
+
+#[test]
+fn load_error_tells_a_deleted_file_from_an_offline_folder() {
+    let dir = std::env::temp_dir().join(format!("oculante-load-error-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let broken = dir.join("broken.jpg");
+    std::fs::write(&broken, b"not a picture").unwrap();
+    for (path, expected) in [
+        (dir.join("deleted.jpg"), true),
+        (dir.join("offline").join("a.jpg"), false),
+        (broken, false),
+    ] {
+        let (image_sender, _images) = mpsc::channel();
+        let (message_sender, messages) = mpsc::channel();
+        let (_stop, stop_receiver) = mpsc::channel();
+        send_image_threaded(&path, 0, 7, image_sender, message_sender, stop_receiver, None,
+            DecoderSettings::default());
+        let error = loop {
+            match messages.recv_timeout(std::time::Duration::from_secs(20)).unwrap() {
+                Message::LoadError { load, path, missing, .. } => break (load, path, missing),
+                _ => continue,
+            }
+        };
+        assert_eq!(error, (7, path, expected));
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -2,6 +2,9 @@
 ///
 /// The image is kept on the GPU as a grid of texture tiles, which are drawn
 /// from egui paint callbacks: the main view and the zoom preview.
+#[path = "staged_image.rs"]
+mod staged_image;
+pub(crate) use staged_image::{Options, Stage};
 use crate::utils::ColorChannel;
 use glam::{Mat4, Vec4};
 use glow::HasContext;
@@ -388,7 +391,7 @@ impl GlowRenderer {
                     filter,
                     premultiply,
                 );
-                if cols * rows > 1 {
+                if throttle_upload(cols.saturating_mul(rows), width, height) {
                     wait_for_upload(gl);
                 }
                 tiles.push(GlowTile {
@@ -420,7 +423,7 @@ impl GlowRenderer {
             return false;
         }
 
-        let several = tiles.len() > 1;
+        let several = throttle_upload(tiles.len() as u32, width, height);
         for tile in tiles {
             let region = Region {
                 row_length: width,
@@ -459,7 +462,7 @@ impl GlowRenderer {
             return false;
         }
 
-        let several = tiles.len() > 1;
+        let several = throttle_upload(tiles.len() as u32, width, height);
         for tile in tiles {
             // the part of the area on this tile
             let x = area.x.max(tile.x);
@@ -646,6 +649,15 @@ pub fn paint_quads(
         gl.use_program(None);
         gl.bind_vertex_array(None);
     }
+}
+
+/// Drawing and all uploads use the same ordered GL context. Let ordinary
+/// two-tile photos queue like a single tile. Reserve four bytes per pixel
+/// even for RGB, plus headroom for the mip chain. Keep the old per-tile
+/// barrier on larger grids to bound driver staging memory.
+fn throttle_upload(count: u32, width: u32, height: u32) -> bool {
+    const PIXELS: u64 = 96 * 1024 * 1024 / 4;
+    count > 1 && (count > 2 || u64::from(width) * u64::from(height) > PIXELS)
 }
 
 /// Wait until the GPU has copied the last upload. The driver uploads through a
@@ -1097,5 +1109,23 @@ mod tests {
             shown(ColorChannel::Blue, TexFormat::Rgb8, texel),
             Vec4::new(0.3, 0.3, 0.3, 1.0)
         );
+    }
+}
+
+#[cfg(test)]
+mod upload_budget_tests {
+    use super::*;
+    #[test]
+    fn ordinary_tiles_share_one_queue_but_large_grids_are_throttled() {
+        for (w, h) in [(4095u32, 4096u32), (4096, 4096), (4097, 4096), (4016, 6016),
+                       (4096, 6144), (6144, 4096)] {
+            let n = w.div_ceil(TILE_TARGET) * h.div_ceil(TILE_TARGET);
+            assert!(!throttle_upload(n, w, h));
+        }
+        assert!(throttle_upload(2, 4096, 6145));
+        assert!(throttle_upload(4, 4097, 4097));
+        assert!(throttle_upload(3, 1, 8193));
+        assert!(throttle_upload(2, u32::MAX, u32::MAX));
+        assert!(throttle_upload(12, 12000, 12000));
     }
 }

@@ -132,10 +132,6 @@ pub const UNTINTED: Color32 = Color32::WHITE;
 pub const PURE_RED: Color32 = hsl(0, 100, 50);
 pub const PURE_GREEN: Color32 = hsl(120, 100, 50);
 pub const PURE_BLUE: Color32 = hsl(240, 100, 50);
-// The fill under the lines of the histogram
-pub const CHANNEL_FILL_RED: Color32 = Color32::from_rgba_premultiplied(70, 0, 0, 0);
-pub const CHANNEL_FILL_GREEN: Color32 = Color32::from_rgba_premultiplied(0, 70, 0, 0);
-pub const CHANNEL_FILL_BLUE: Color32 = Color32::from_rgba_premultiplied(0, 0, 70, 0);
 
 // What is wrong, what is to be seen, what is to be known
 pub const RED: Color32 = hsl(0, 100, 65);

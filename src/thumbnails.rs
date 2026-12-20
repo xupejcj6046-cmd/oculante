@@ -45,19 +45,24 @@ impl Thumbnails {
             let pool = self.pool.clone();
             std::thread::spawn(move || {
                 loop {
-                    let num = *pool.lock().unwrap();
-                    if num > MAX_THREADS {
-                        std::thread::sleep(Duration::from_millis(100));
-                    } else {
-                        break;
+                    {
+                        let mut active = pool.lock().unwrap();
+                        if *active < MAX_THREADS {
+                            *active += 1;
+                            break;
+                        }
                     }
+                    std::thread::sleep(Duration::from_millis(100));
                 }
-                *pool.lock().unwrap() += 1;
                 if let Err(e) = generate(&fp) {
                     error!("Error generating thumbnail: {e}");
                 }
-                let num = *pool.lock().unwrap();
-                *pool.lock().unwrap() = num.saturating_sub(1);
+                {
+                    let mut active = pool.lock().unwrap();
+                    *active = active.saturating_sub(1);
+                }
+                // An idle picker must notice a completed thumbnail without a mouse move.
+                crate::utils::request_repaint();
             });
             self.ids.insert(cached_path);
             bail!("Thumbnail not yet present.");

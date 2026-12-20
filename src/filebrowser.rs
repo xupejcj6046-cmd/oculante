@@ -287,6 +287,7 @@ pub fn browse<F: FnMut(&PathBuf)>(
     let mut clicked = None;
 
     let num_entries = entries.len();
+    let mut candidate = None;
 
     let item_spacing = 6.;
     ui.add_space(item_spacing);
@@ -587,6 +588,7 @@ pub fn browse<F: FnMut(&PathBuf)>(
                                     &entries,
                                     &mut settings.file_sort,
                                     &mut state.thumbnails,
+                                    &mut candidate,
                                 );
                                 return;
                             }
@@ -614,14 +616,16 @@ pub fn browse<F: FnMut(&PathBuf)>(
                                                 }
                                             }
                                             for i in range {
-                                                if render_file_icon(
+                                                let icon = render_file_icon(
                                                     &entries[i].path,
                                                     entries[i].is_dir,
                                                     ui,
                                                     &mut state.thumbnails,
-                                                )
-                                                .clicked()
-                                                {
+                                                );
+                                                if !entries[i].is_dir && (candidate.is_none() || icon.hovered()) {
+                                                    candidate = Some((entries[i].path.clone(), icon.hovered()));
+                                                }
+                                                if icon.clicked() {
                                                     clicked = Some(i);
                                                 }
                                             }
@@ -631,7 +635,9 @@ pub fn browse<F: FnMut(&PathBuf)>(
                         });
                 });
 
-                // ui.add_space(10.);
+                if !save && let Some(hint) = candidate.take() {
+                    ui.ctx().data_mut(|d| d.insert_temp(Id::new("visible_still"), hint));
+                }
 
                 if save {
                     let save_ui = ui
@@ -828,6 +834,7 @@ fn list(
     entries: &[&FileInfo],
     sort: &mut FileSort,
     thumbnails: &mut Thumbnails,
+    candidate: &mut Option<(PathBuf, bool)>,
 ) -> Option<usize> {
     let row_height = 34.;
     let picture = vec2(row_height * 4. / 3., row_height) - vec2(4., 4.);
@@ -896,6 +903,10 @@ fn list(
                     };
                     label(ui, date.map(date_text).unwrap_or_default());
                 });
+                let hovered = row.response().hovered();
+                if !entry.is_dir && (candidate.is_none() || hovered) {
+                    *candidate = Some((entry.path.clone(), hovered));
+                }
                 if row.response().clicked() {
                     clicked = Some(row.index());
                 }
@@ -1006,6 +1017,7 @@ pub fn browse_for_image_path(state: &mut OculanteState) {
             .pick_file();
         if let Some(file_path) = file_dialog_result {
             let _ = load_sender.send(file_path);
+            crate::utils::request_repaint();
         }
     });
 }

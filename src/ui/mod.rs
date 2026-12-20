@@ -5,8 +5,6 @@ pub const PANEL_WIDTH: f32 = 260.0;
 
 mod info_ui;
 pub use info_ui::info_ui;
-mod palette_ui;
-pub use palette_ui::palette_ui;
 mod settings_ui;
 pub use settings_ui::settings_ui;
 mod top_bar;
@@ -29,12 +27,10 @@ use crate::filebrowser::browse_for_image_path;
 use crate::icons::*;
 use crate::utils::*;
 use egui::{self, *};
-use epaint::TextShape;
 use image::DynamicImage;
 use log::{debug, error, info};
 #[cfg(not(any(target_os = "netbsd", target_os = "freebsd")))]
 use mouse_position::mouse_position::Mouse;
-use nalgebra::Vector2;
 use std::{f32, ops::RangeInclusive, path::Path, time::Instant};
 use strum::IntoEnumIterator;
 use text::{LayoutJob, TextWrapping};
@@ -43,26 +39,19 @@ use text::{LayoutJob, TextWrapping};
 use crate::filebrowser;
 
 use crate::{
-    appstate::{ImageGeometry, OculanteState},
+    appstate::OculanteState,
     file_encoder::FileEncoder,
     image_editing::{
-        Channel, GradientStop, ImageOperation, ImgOpItem, MeasureShape, ScaleFilter, process_pixels,
+        ScaleFilter, process_pixels,
     },
-    paint::PaintStroke,
-    settings::{ColorTheme, VolatileSettings, set_system_theme},
-    shortcuts::{key_pressed, lookup},
+    settings::{ColorTheme, set_system_theme},
+    shortcuts::lookup,
     thumbnails::{self, THUMB_CAPTION_HEIGHT, THUMB_SIZE, Thumbnails},
 };
 
-#[cfg(feature = "turbo")]
-use crate::image_editing::{cropped_range, lossless_tx};
 
 pub trait EguiExt {
     fn label_i(&mut self, _text: impl Into<WidgetText>) -> Response {
-        unimplemented!()
-    }
-
-    fn label_unselectable(&mut self, _text: impl Into<WidgetText>) -> Response {
         unimplemented!()
     }
 
@@ -111,13 +100,6 @@ pub trait EguiExt {
         unimplemented!()
     }
 
-    fn styled_collapsing<R>(
-        &mut self,
-        _heading: impl Into<WidgetText>,
-        _add_contents: impl FnOnce(&mut Ui) -> R,
-    ) -> CollapsingResponse<R> {
-        todo!()
-    }
 }
 
 impl EguiExt for Ui {
@@ -230,10 +212,6 @@ impl EguiExt for Ui {
     }
 
     /// Unselectable label
-    fn label_unselectable(&mut self, text: impl Into<WidgetText>) -> Response {
-        self.add(egui::Label::new(text).selectable(false))
-    }
-
     fn styled_menu_button(
         &mut self,
         title: impl Into<WidgetText>,
@@ -323,18 +301,6 @@ impl EguiExt for Ui {
         r
     }
 
-    fn styled_collapsing<R>(
-        &mut self,
-        heading: impl Into<WidgetText>,
-        add_contents: impl FnOnce(&mut Ui) -> R,
-    ) -> CollapsingResponse<R> {
-        self.style_mut().visuals.collapsing_header_frame = true;
-        self.style_mut().visuals.indent_has_left_vline = false;
-
-        CollapsingHeader::new(heading)
-            .icon(caret_icon)
-            .show_unindented(self, add_contents)
-    }
 
     fn styled_slider<Num: emath::Numeric>(
         &mut self,
@@ -486,108 +452,6 @@ fn parse_icon_plus_text(line: &str) -> (Option<String>, String) {
     (None, trimmed.to_owned())
 }
 
-fn measure_ui(ui: &mut Ui, state: &mut OculanteState) {
-    ui.styled_collapsing("測量", |ui| {
-        ui.vertical_centered_justified(|ui| {
-            dark_panel(ui, |ui| {
-                annotate::select_button(ui, true);
-                ui.allocate_space(vec2(ui.available_width(), 0.));
-                // draw a line using egui with the mouse
-
-                let cursor_abs = ui.input(|i| i.pointer.hover_pos()).unwrap_or_default();
-
-                let cursor_relative = pos_from_coord(
-                    state.image_geometry.offset,
-                    Vector2::new(cursor_abs.x, cursor_abs.y),
-                    Vector2::new(
-                        state.image_geometry.dimensions.0 as f32,
-                        state.image_geometry.dimensions.1 as f32,
-                    ),
-                    state.image_geometry.scale,
-                );
-
-                let x = state
-                    .edit_state
-                    .image_op_stack
-                    .iter()
-                    .filter(|op| matches!(op.operation, ImageOperation::Measure { .. }))
-                    .collect::<Vec<_>>();
-                if x.len() != 1 {
-                    state
-                        .edit_state
-                        .image_op_stack
-                        .push(ImgOpItem::new(ImageOperation::Measure {
-                            shapes: vec![MeasureShape::new_rect(vec![(0, 0), (0, 0)])],
-                        }));
-                }
-
-                if ui.ctx().input(|r| r.pointer.secondary_pressed()) {
-                    for op in &mut state.edit_state.image_op_stack {
-                        if !op.active {
-                            continue;
-                        }
-                        if let ImageOperation::Measure { shapes } = &mut op.operation {
-                            for shape in shapes {
-                                if let MeasureShape::Rect { points, .. } = shape {
-                                    points[0].0 = cursor_relative.x as u32;
-                                    points[0].1 = cursor_relative.y as u32;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if ui.ctx().input(|r| r.pointer.secondary_down()) {
-                    for op in &mut state.edit_state.image_op_stack {
-                        if !op.active {
-                            continue;
-                        }
-                        if let ImageOperation::Measure { shapes } = &mut op.operation {
-                            for shape in shapes {
-                                if let MeasureShape::Rect { points, .. } = shape {
-                                    points[1].0 = cursor_relative.x as u32;
-                                    points[1].1 = cursor_relative.y as u32;
-                                }
-                            }
-                        }
-                    }
-                }
-                if ui.ctx().input(|r| r.pointer.secondary_released()) {
-                    for op in &mut state.edit_state.image_op_stack {
-                        if !op.active {
-                            continue;
-                        }
-                        if let ImageOperation::Measure { shapes } = &mut op.operation {
-                            for shape in shapes {
-                                if let MeasureShape::Rect { points, .. } = shape {
-                                    points[1].0 = cursor_relative.x as u32;
-                                    points[1].1 = cursor_relative.y as u32;
-                                }
-                            }
-                        }
-                    }
-                }
-            });
-        });
-
-        ui.label("在圖上按住右鍵拖曳來測量。");
-
-        // only the measurement itself, the other operations have their place in the edit panel
-        for op in &mut state.edit_state.image_op_stack {
-            if !matches!(op.operation, ImageOperation::Measure { .. }) {
-                continue;
-            }
-            op.operation.ui(
-                ui,
-                &state.image_geometry,
-                &mut state.mouse_grab,
-                &mut state.volatile_settings,
-                op.id,
-            );
-        }
-    });
-}
-
 // TODO redo as impl UI
 pub fn tooltip(r: Response, tooltip: &str, hotkey: &str, _ui: &mut Ui) -> Response {
     r.on_hover_ui(|ui| {
@@ -699,59 +563,6 @@ pub fn drag_area(ui: &mut Ui, state: &mut OculanteState) {
                 .memory_mut(|w| w.data.remove::<(i32, i32)>("offset".into()))
         }
     }
-}
-
-pub fn blank_icon(
-    _ui: &egui::Ui,
-    _rect: egui::Rect,
-    _visuals: &egui::style::WidgetVisuals,
-    _is_open: bool,
-) {
-}
-
-pub(crate) fn caret_icon(ui: &mut egui::Ui, openness: f32, response: &egui::Response) {
-    let color = accent_color(ui.ctx());
-    let galley = ui.ctx().fonts_mut(|fonts| {
-        fonts.layout(
-            CARET_RIGHT.to_string(),
-            FontId::proportional(12.),
-            color,
-            10.,
-        )
-    });
-    // Text is rotated around its top left corner. Go by where the glyph itself
-    // is drawn inside the text, and place that corner so the glyph stays in the
-    // middle of the icon area however far it is rotated. Offsets that depend on
-    // the metrics of the font break with every change to the text layout.
-    let angle = egui::lerp(0.0..=f32::consts::PI / 2., openness);
-    let glyph_center = galley.mesh_bounds.center().to_vec2();
-    let pos = response.rect.center() - emath::Rot2::from_angle(angle) * glyph_center;
-    ui.painter()
-        .add(TextShape::new(pos, galley, color).with_angle(angle));
-}
-
-fn light_panel<R>(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui) -> R) {
-    let panel_bg_color = PANEL.of(ui);
-
-    egui::Frame::new()
-        .fill(panel_bg_color)
-        .corner_radius(ui.style().visuals.widgets.active.corner_radius)
-        .inner_margin(Margin::same(6))
-        .show(ui, |ui| {
-            ui.scope(add_contents);
-        });
-}
-
-pub(crate) fn dark_panel<R>(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui) -> R) {
-    let panel_bg_color = FIELD.of(ui);
-
-    egui::Frame::new()
-        .fill(panel_bg_color)
-        .corner_radius(ui.style().visuals.widgets.active.corner_radius)
-        .inner_margin(Margin::same(6))
-        .show(ui, |ui| {
-            ui.scope(add_contents);
-        });
 }
 
 /// Save an image to a path using encoding options and generate a thumbnail

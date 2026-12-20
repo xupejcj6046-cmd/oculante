@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug)]
 pub struct Cache {
+    pub(crate) ahead: crate::look_ahead::LookAhead,
     /// By file and by which of its images, see `image_loader::image_count`
     pub data: HashMap<(PathBuf, usize), CachedImage>,
     /// How many images are kept at most
@@ -61,6 +62,7 @@ impl Cache {
         system.refresh_memory();
         let total_memory = system.total_memory();
         Self {
+            ahead: Default::default(),
             data: Default::default(),
             cache_size,
             byte_budget: CacheMemory::Auto.bytes(total_memory),
@@ -70,8 +72,43 @@ impl Cache {
 
     /// Keeps to the memory of the settings, the oldest images go if they no longer fit
     pub fn set_memory(&mut self, memory: CacheMemory) {
+        self.ahead.cancel();
         self.byte_budget = memory.bytes(self.total_memory);
         self.trim();
+    }
+
+    /// A speculative still may only use otherwise unused bytes. Keep
+    /// the normal cache intact until the next image is actually requested.
+    pub(crate) fn spare_bytes(&self) -> usize {
+        if self.cache_size < 2 {
+            return 0;
+        }
+        self.byte_budget.saturating_sub(self.bytes())
+    }
+
+    /// Keep the byte ceiling even at saturation. Only replace a single
+    /// unused still with another. Never evict the displayed file, multi-page
+    /// entries, shared buffers or a neighbour that is already cached.
+    pub(crate) fn reserve_neighbour(&mut self, shown: &Path, next: &Path) {
+        if self.cache_size < 2 || self.data.len() < 2 || self.get(next, 0).is_some() {
+            return;
+        }
+        let Some(current) = self.data.get(&(shown.to_owned(), 0)) else { return };
+        let wanted = current.data.as_bytes().len().min(crate::look_ahead::MAX_DECODED);
+        let spare = self.spare_bytes();
+        if spare >= wanted || wanted < 1024 * 1024 || wanted > self.byte_budget {
+            return;
+        }
+        let victim = self.data.iter()
+            .filter(|((p, item), v)| p != shown && *item == 0 && Arc::strong_count(&v.data) == 1
+                && !self.data.keys().any(|(k, i)| k == p && *i != 0))
+            .min_by_key(|(_, v)| v.created);
+        if let Some((key, v)) = victim
+            && v.data.as_bytes().len() >= wanted - spare
+        {
+            let key = key.clone();
+            self.data.remove(&key);
+        }
     }
 
     pub fn get(&self, path: &Path, item: usize) -> Option<Arc<DynamicImage>> {
@@ -82,10 +119,12 @@ impl Cache {
 
     /// Forget all images of a file
     pub fn remove(&mut self, path: &Path) {
+        self.ahead.cancel();
         self.data.retain(|(p, _), _| p != path);
     }
 
     pub fn clear(&mut self) {
+        self.ahead.cancel();
         self.data.clear()
     }
 
