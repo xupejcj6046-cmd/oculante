@@ -325,6 +325,14 @@ pub enum ImageOperation {
     LUT(String),
     /// Arrows, frames, text and more, on top of everything else
     Annotate(Vec<Annotation>),
+    /// 色溫，-100 偏冷到 100 偏暖，見 [`crate::adjust`]
+    Temperature(i32),
+    /// 暗角，-100 四周變亮到 100 四周變暗
+    Vignette(i32),
+    /// 一鍵濾鏡
+    Look(crate::adjust::Look),
+    /// 拉直：百分之一度，順時針為正，裁掉黑角
+    Straighten(i32),
 }
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Clone, Serialize, Deserialize)]
@@ -387,6 +395,10 @@ impl fmt::Display for ImageOperation {
             Self::LUT(_) => write!(f, "套用色彩 LUT"),
             Self::Filter3x3(_) => write!(f, "3×3 濾鏡"),
             Self::Annotate(_) => write!(f, "標註"),
+            Self::Temperature(_) => write!(f, "色溫"),
+            Self::Vignette(_) => write!(f, "暗角"),
+            Self::Look(look) => write!(f, "濾鏡：{}", look.name()),
+            Self::Straighten(_) => write!(f, "拉直"),
             // _ => write!(f, "Not implemented Display"),
         }
     }
@@ -430,7 +442,9 @@ impl ImageOperation {
                 | Self::ChromaticAberration(_)
                 | Self::Filter3x3(_)
                 | Self::ScaleImageMinMax
-                | Self::Annotate(_),
+                | Self::Annotate(_)
+                | Self::Vignette(_)
+                | Self::Straighten(_),
         )
     }
 
@@ -876,6 +890,21 @@ impl ImageOperation {
             }
             Self::Desaturate(val) => ui.styled_slider(val, 0..=100),
             Self::Contrast(val) => ui.styled_slider(val, -128..=128),
+            Self::Temperature(val) | Self::Vignette(val) => ui.styled_slider(val, -100..=100),
+            Self::Straighten(val) => ui.styled_slider(val, -4500..=4500),
+            Self::Look(look) => {
+                let mut x = ui.allocate_response(vec2(0.0, 0.0), Sense::click_and_drag());
+                egui::ComboBox::from_id_salt(("look", item_id))
+                    .selected_text(look.name())
+                    .show_ui(ui, |ui| {
+                        for l in crate::adjust::Look::ALL {
+                            if ui.selectable_value(look, l, l.name()).clicked() {
+                                x.mark_changed();
+                            }
+                        }
+                    });
+                x
+            }
             Self::CropPerspective {
                 points,
                 original_size,
@@ -1499,6 +1528,10 @@ impl ImageOperation {
             Self::Filter3x3(amt) => {
                 *img = filter3x3(img, &amt.map(|a| a as f32 / 100.));
             }
+            Self::Vignette(amt) => crate::adjust::vignette(img, *amt),
+            Self::Straighten(angle) if *angle != 0 => {
+                crate::adjust::straighten(img, *angle as f32 / crate::adjust::STRAIGHTEN_SCALE)
+            }
             // Edits saved before the LUT became a pixel operation have it here
             Self::LUT(lut_name) => {
                 let lut = hald_clut(lut_name)?;
@@ -1738,6 +1771,7 @@ impl ImageOperation {
                     p[2] /= p[3];
                 }
             }
+            Self::Temperature(amt) => crate::adjust::temperature(p, *amt),
             Self::Contrast(val) => {
                 let factor: f32 = (1.015_686_3 * (*val as f32 / 255. + 1.0))
                     / (1.0 * (1.015_686_3 - *val as f32 / 255.));
@@ -2217,6 +2251,8 @@ pub fn process_pixels(dynimage: &mut DynamicImage, operators: &Vec<ImageOperatio
     // Made ready once. An operation that can't be is left out, the others run,
     // and the error is returned after.
     let mut problem = None;
+    // 一鍵濾鏡拆成它的調整
+    let operators = crate::adjust::expand_looks(operators);
     let ops = operators
         .iter()
         .enumerate()
