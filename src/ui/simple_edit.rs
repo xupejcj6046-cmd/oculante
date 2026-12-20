@@ -1,8 +1,15 @@
-//! 簡單編輯：拉框裁切、轉向、翻轉、調大小、亮度、對比、飽和度、自動調整、存檔。
+//! 簡單編輯：分成調整／濾鏡／畫圖／變形四頁，下面是還原和存檔。
+//! 拉框裁切、轉向、翻轉、調大小、存檔在這個檔；調整和濾鏡在 `adjust`，
+//! 拉直和梯形校正在 `geometry`，畫圖用官方的標註（`crate::ui::annotate`）。
 //!
 //! 用的是原本的編輯堆疊（`image_op_stack`、`pixel_op_stack`），所以切到「進階」
 //! 看得到同一批編輯，存檔也走原本的流程。這裡只管把常用的幾項放在一起，
-//! 並讓它們在堆疊裡保持固定的順序：轉向 → 左右翻轉 → 裁切 → 調大小。
+//! 並讓它們在堆疊裡保持固定的順序：轉向 → 左右翻轉 → 拉直 → 梯形校正 → 裁切 → 調大小。
+
+mod adjust;
+mod geometry;
+
+use geometry::{set_straighten, straighten_degrees};
 
 use super::*;
 use crate::appstate::{ImageGeometry, Message, OculanteState};
@@ -80,6 +87,65 @@ pub struct SimpleEdit {
     paused: Vec<(u64, bool)>,
     /// 工具列改了編輯，面板要重算一次圖
     pub changed: bool,
+    /// 正在拉梯形校正的四個角：左上、右上、右下、左下，0 到 1
+    pub perspective: Option<[Pos2; 4]>,
+    perspective_drag: Option<usize>,
+    /// 拉直的滑桿正在拖，圖上畫格線
+    show_grid: bool,
+    /// 濾鏡按鈕上的小圖，是哪個 image_version 的
+    look_previews: Option<(u64, Previews)>,
+    /// 這個檔案有沒有原圖備份（每格都去看檔案太浪費，存檔、復原後重看）
+    backup: Option<(PathBuf, bool)>,
+}
+
+/// 濾鏡小圖的材質（egui 的材質沒有 Debug）
+#[derive(Clone)]
+struct Previews(Vec<egui::TextureHandle>);
+
+impl std::fmt::Debug for Previews {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} 張濾鏡小圖", self.0.len())
+    }
+}
+
+impl SimpleEdit {
+    /// 拉框或拉四個角到一半：有運算暫時關著，不能存檔、不能換頁
+    pub fn busy(&self) -> bool {
+        self.cropping || self.perspective.is_some()
+    }
+}
+
+/// 簡單編輯的分頁
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Tab {
+    #[default]
+    Adjust,
+    Looks,
+    Draw,
+    Transform,
+}
+
+impl Tab {
+    const ALL: [Tab; 4] = [Tab::Adjust, Tab::Looks, Tab::Draw, Tab::Transform];
+
+    fn label(self) -> &'static str {
+        match self {
+            Tab::Adjust => "調整",
+            Tab::Looks => "濾鏡",
+            Tab::Draw => "畫圖",
+            Tab::Transform => "變形",
+        }
+    }
+}
+
+/// 拉框或拉四個角到一半就收掉（換圖、關面板、換頁時），暫停的運算放回去
+pub fn cancel_modes(state: &mut OculanteState) {
+    if state.edit_state.simple.cropping {
+        finish_crop(state, false);
+    }
+    if state.edit_state.simple.perspective.is_some() {
+        geometry::finish_perspective(state, false);
+    }
 }
 
 // ===== 堆疊裡的固定位置 =====
@@ -89,8 +155,10 @@ fn order_key(op: &ImageOperation) -> Option<u8> {
     match op {
         ImageOperation::Rotate(_) => Some(0),
         ImageOperation::Flip(false) => Some(1),
-        ImageOperation::Crop(_) => Some(2),
-        ImageOperation::Resize { .. } => Some(3),
+        ImageOperation::Straighten(_) => Some(2),
+        ImageOperation::CropPerspective { .. } => Some(3),
+        ImageOperation::Crop(_) => Some(4),
+        ImageOperation::Resize { .. } => Some(5),
         _ => None,
     }
 }
@@ -204,6 +272,7 @@ pub fn rotate(stack: &mut Vec<ImgOpItem>, simple: &mut SimpleEdit, clockwise: bo
     }
     set_rotation(stack, rotation(stack) + delta);
     map_crop(stack, simple, if clockwise { margins_cw } else { margins_ccw });
+    geometry::map_perspective(stack, false, if clockwise { 1 } else { 3 });
     swap_resize(stack);
     simple.changed = true;
 }
@@ -211,29 +280,48 @@ pub fn rotate(stack: &mut Vec<ImgOpItem>, simple: &mut SimpleEdit, clockwise: bo
 /// 把看到的圖左右翻（`horizontal`）或上下翻。上下翻等於左右翻再轉 180 度。
 pub fn flip(stack: &mut Vec<ImgOpItem>, simple: &mut SimpleEdit, horizontal: bool) {
     toggle_flip(stack);
+    // 鏡像過來，拉直的方向也反過來
+    let degrees = straighten_degrees(stack);
+    if degrees != 0. {
+        set_straighten(stack, -degrees);
+    }
     if horizontal {
         map_crop(stack, simple, margins_flip_h);
+        geometry::map_perspective(stack, true, 0);
     } else {
         set_rotation(stack, rotation(stack) + 180);
         map_crop(stack, simple, margins_flip_v);
+        geometry::map_perspective(stack, true, 2);
     }
     simple.changed = true;
 }
 
-/// 裁切後、調大小前的圖有多大
+/// 裁切後、調大小前的圖有多大：照堆疊一步一步算轉向、拉直、梯形校正、裁切
 pub fn size_before_resize(stack: &[ImgOpItem], original: (u32, u32)) -> (u32, u32) {
     let mut dims = original;
-    if matches!(rotation(stack), 90 | 270) {
-        dims = (dims.1, dims.0);
-    }
-    if let Some(ImageOperation::Crop(m)) = stack
-        .iter()
-        .find(|item| item.active && matches!(item.operation, ImageOperation::Crop(_)))
-        .map(|item| &item.operation)
-        && *m != [0, 0, 0, 0]
-    {
-        let window = cropped_range(m, &dims);
-        dims = (window[2].max(1), window[3].max(1));
+    for item in stack.iter().filter(|item| item.active) {
+        match &item.operation {
+            ImageOperation::Rotate(a) if matches!(a.rem_euclid(360), 90 | 270) => {
+                dims = (dims.1, dims.0)
+            }
+            ImageOperation::Straighten(a) => {
+                dims = crate::adjust::straighten_size(
+                    dims,
+                    *a as f32 / crate::adjust::STRAIGHTEN_SCALE,
+                )
+            }
+            ImageOperation::CropPerspective { points, .. } => {
+                if let Some((_, size)) = crate::image_editing::perspective(points) {
+                    dims = size;
+                }
+            }
+            ImageOperation::Crop(m) if *m != [0, 0, 0, 0] => {
+                let window = cropped_range(m, &dims);
+                dims = (window[2].max(1), window[3].max(1));
+            }
+            ImageOperation::Resize { .. } => break,
+            _ => {}
+        }
     }
     dims
 }
@@ -611,8 +699,8 @@ pub fn simple_edit_ui(
                 .on_hover_text("原本的完整工具：濾鏡、色階、曲線、繪圖、標註等，目前的編輯會保留")
                 .clicked()
             {
-                if state.edit_state.simple.cropping {
-                    finish_crop(state, false);
+                if state.edit_state.simple.busy() {
+                    cancel_modes(state);
                     *image_changed = true;
                 }
                 state.persistent_settings.advanced_edit = true;
@@ -620,14 +708,69 @@ pub fn simple_edit_ui(
         });
     });
 
+    // 分頁，換圖也記得在哪一頁
+    let tab_id = Id::new("simple_edit_tab");
+    let mut tab: Tab = ctx.data(|d| d.get_temp(tab_id)).unwrap_or_default();
+    let before = tab;
+    ui.columns(Tab::ALL.len(), |col| {
+        for (i, t) in Tab::ALL.into_iter().enumerate() {
+            col[i].vertical_centered_justified(|ui| {
+                let (fill, text) = selection_colors(ui);
+                let on = tab == t;
+                let mut label = RichText::new(t.label()).strong();
+                if on {
+                    label = label.color(text);
+                }
+                let mut button = Button::new(label).min_size(vec2(0., 30.));
+                if on {
+                    button = button.fill(fill);
+                }
+                if ui.add(button).clicked() {
+                    tab = t;
+                }
+            });
+        }
+    });
+    if tab != before {
+        // 拉框、拉四個角到一半換頁就取消
+        if state.edit_state.simple.busy() {
+            cancel_modes(state);
+            *image_changed = true;
+        }
+        ctx.data_mut(|d| d.insert_temp(tab_id, tab));
+    }
+    // 只有「畫圖」頁滑鼠拿來畫，其他頁拿來拖圖
+    // （沒有工具時標註那邊會收掉打到一半的字和選取）
+    if tab != Tab::Draw {
+        state.edit_state.annotate.tool = None;
+    }
+    state.edit_state.simple.show_grid = false;
+
     egui::ScrollArea::vertical()
         .scroll_source(egui::containers::scroll_area::ScrollSource::ALL)
         .show(ui, |ui| {
             ui.vertical_centered_justified(|ui| {
-                crop_section(ui, state, image_changed);
-                transform_section(ui, state, image_changed);
-                resize_section(ui, state, original, image_changed);
-                color_section(ui, state, pixels_changed);
+                match tab {
+                    Tab::Adjust => adjust::adjust_section(ui, state, image_changed, pixels_changed),
+                    Tab::Looks => adjust::looks_section(ui, state, pixels_changed),
+                    Tab::Draw => {
+                        section(ui, "畫圖");
+                        if crate::ui::annotate::simple_panel_ui(
+                            ui,
+                            &mut state.edit_state.image_op_stack,
+                            &mut state.edit_state.annotate,
+                        ) {
+                            *image_changed = true;
+                        }
+                    }
+                    Tab::Transform => {
+                        crop_section(ui, state, image_changed);
+                        transform_section(ui, state, image_changed);
+                        geometry::straighten_section(ui, state, image_changed);
+                        geometry::perspective_section(ui, state, image_changed);
+                        resize_section(ui, state, original, image_changed);
+                    }
+                }
                 ui.add_space(8.);
                 ui.separator();
                 if ui
@@ -651,6 +794,18 @@ pub fn simple_edit_ui(
             state.pointer_over_ui || state.window_was_open,
             &mut state.edit_state.block_panning,
         );
+    }
+    if state.edit_state.simple.perspective.is_some() {
+        geometry::perspective_canvas(
+            &ctx,
+            &mut state.edit_state.simple,
+            &state.image_geometry,
+            state.pointer_over_ui || state.window_was_open,
+            &mut state.edit_state.block_panning,
+        );
+    }
+    if state.edit_state.simple.show_grid {
+        geometry::grid_canvas(&ctx, &state.image_geometry);
     }
 }
 
@@ -687,8 +842,12 @@ fn crop_section(ui: &mut Ui, state: &mut OculanteState, image_changed: &mut bool
     if !cropping {
         let text = if has_crop { "重新調整裁切框" } else { "拉框裁切" };
         if ui
-            .button(text)
+            .add_enabled(
+                state.edit_state.simple.perspective.is_none(),
+                Button::new(text),
+            )
             .on_hover_text("在圖上按住滑鼠拖曳，框出要留下的範圍")
+            .on_disabled_hover_text("先套用或取消梯形校正")
             .clicked()
         {
             start_crop(state);
@@ -792,124 +951,13 @@ fn resize_section(
     );
 }
 
-fn color_section(ui: &mut Ui, state: &mut OculanteState, pixels_changed: &mut bool) {
-    section(ui, "顏色");
-    let stack = &mut state.edit_state.pixel_op_stack;
-
-    let brightness = pixel_value(
-        stack,
-        |op| match op {
-            ImageOperation::Brightness(v) => Some(*v),
-            _ => None,
-        },
-        0,
-    );
-    let mut b = (brightness as f32 / BRIGHTNESS_SCALE).round() as i32;
-    if ui
-        .add(Slider::new(&mut b, -100..=100).text("亮度"))
-        .changed()
-    {
-        set_pixel_value(
-            stack,
-            |op| matches!(op, ImageOperation::Brightness(_)),
-            (b as f32 * BRIGHTNESS_SCALE).round() as i32,
-            0,
-            ImageOperation::Brightness,
-        );
-        *pixels_changed = true;
-    }
-
-    let contrast = pixel_value(
-        stack,
-        |op| match op {
-            ImageOperation::Contrast(v) => Some(*v),
-            _ => None,
-        },
-        0,
-    );
-    let mut c = (contrast as f32 / CONTRAST_SCALE).round() as i32;
-    if ui
-        .add(Slider::new(&mut c, -100..=100).text("對比"))
-        .changed()
-    {
-        set_pixel_value(
-            stack,
-            |op| matches!(op, ImageOperation::Contrast(_)),
-            (c as f32 * CONTRAST_SCALE).round() as i32,
-            0,
-            ImageOperation::Contrast,
-        );
-        *pixels_changed = true;
-    }
-
-    let saturation = pixel_value(
-        stack,
-        |op| match op {
-            ImageOperation::HSV((0, s, 100)) => Some(*s - 100),
-            _ => None,
-        },
-        0,
-    );
-    let mut s = saturation;
-    if ui
-        .add(Slider::new(&mut s, -100..=100).text("飽和度"))
-        .changed()
-    {
-        set_pixel_value(
-            stack,
-            |op| matches!(op, ImageOperation::HSV((0, _, 100))),
-            s,
-            0,
-            |s| ImageOperation::HSV((0, s + 100, 100)),
-        );
-        *pixels_changed = true;
-    }
-
-    let auto = find(stack, |op| matches!(op, ImageOperation::Levels(_)));
-    let text = if auto.is_some() {
-        "取消自動調整"
-    } else {
-        "一鍵自動調整"
-    };
-    if ui
-        .button(text)
-        .on_hover_text("把最暗的地方調成黑、最亮的調成白，灰濛濛的照片會清楚一點")
-        .clicked()
-    {
-        match auto {
-            Some(i) => {
-                stack.remove(i);
-                *pixels_changed = true;
-            }
-            None => {
-                let levels = state
-                    .current_image
-                    .as_deref()
-                    .map(crate::tone::Histogram::of)
-                    .and_then(|h| auto_levels(&h));
-                match levels {
-                    Some(levels) => {
-                        let default = crate::tone::Levels::default();
-                        state
-                            .edit_state
-                            .pixel_op_stack
-                            .push(ImgOpItem::new(ImageOperation::Levels([
-                                levels, default, default, default,
-                            ])));
-                        *pixels_changed = true;
-                    }
-                    None => state.send_message_info("這張的亮暗已經很完整，不用自動調整"),
-                }
-            }
-        }
-    }
-}
-
 /// 現在為什麼不能存，可以存時是空字串。拉框中、圖還在載入、畫面上的圖不是
 /// 目前這個檔案的（新圖還沒到）、進階面板暫時關掉所有編輯時都不能存。
 pub fn save_blocker(state: &OculanteState) -> &'static str {
     if state.edit_state.simple.cropping {
         "先按「套用裁切」或「取消」再存檔"
+    } else if state.edit_state.simple.perspective.is_some() {
+        "先按梯形校正的「套用」或「取消」再存檔"
     } else if !state.is_loaded || !image_is_current(state) {
         "圖還在載入"
     } else if state.edit_state.skip_processing {
@@ -970,10 +1018,13 @@ fn save_section(ui: &mut Ui, state: &mut OculanteState, ctx: &egui::Context) {
         let modal = Modal::new(window_id::OVERWRITE, ctx);
         // 按下存檔時是哪個檔案：確認前換了圖或還在載入，就不存，免得拿舊圖蓋新檔
         let asked_id = Id::new("simple_overwrite_path");
+        // 按的是「存檔並複製」
+        let copy_id = Id::new("simple_overwrite_copy");
+        let store = crate::originals::store_dir();
         let question = if state.animated {
             format!("{}拍攝日期等 EXIF 資料和檔案修改時間會保留。", overwrite_question(true))
         } else {
-            "要覆蓋原檔嗎？拍攝日期等 EXIF 資料和檔案修改時間會保留。".to_string()
+            "要覆蓋原檔嗎？拍攝日期等 EXIF 資料和檔案修改時間會保留；第一次存檔前會先留一份原圖，之後可以「復原成原圖」。".to_string()
         };
         modal.show(question, |_| {
             let asked = ctx.data(|d| d.get_temp::<PathBuf>(asked_id));
@@ -981,6 +1032,16 @@ fn save_section(ui: &mut Ui, state: &mut OculanteState, ctx: &egui::Context) {
                 state.send_message_err("圖已經換了，沒有存檔");
                 return;
             }
+            // 先留原圖，留不了就不蓋掉原檔
+            let kept = store
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("找不到放原圖的資料夾"))
+                .and_then(|dir| crate::originals::keep_original(dir, &p));
+            if let Err(e) = kept {
+                state.send_message_err(&format!("{e:#}，這次沒有存檔，請改用「另存新檔」"));
+                return;
+            }
+            let copy = ctx.data(|d| d.get_temp::<bool>(copy_id)).unwrap_or(false);
             let result = save_edited(
                 &state.edit_state.result_pixel_op,
                 Some(&p),
@@ -989,7 +1050,13 @@ fn save_section(ui: &mut Ui, state: &mut OculanteState, ctx: &egui::Context) {
                 &encoders,
             );
             match result {
-                Ok(message) => {
+                Ok(mut message) => {
+                    if copy {
+                        match crate::utils::clipboard_set_image(&state.edit_state.result_pixel_op) {
+                            Ok(()) => message.push_str("，也複製到剪貼簿了"),
+                            Err(e) => message.push_str(&format!("，但沒能複製到剪貼簿：{e}")),
+                        }
+                    }
                     state.send_message_info(&message);
                     // 檔案變了，重新讀進來，編輯清空。存過的 .oculante 編輯已經在檔案裡了，
                     // 重新讀的時候不要再套一次
@@ -1001,27 +1068,89 @@ fn save_section(ui: &mut Ui, state: &mut OculanteState, ctx: &egui::Context) {
             }
         });
 
+        // 復原成原圖
+        let restore_modal = Modal::new(window_id::RESTORE, ctx);
+        restore_modal.show(
+            "把這張換回第一次存檔前的原圖嗎？現在的檔案會被換掉，原圖的修改時間也會放回去。",
+            |_| {
+                let asked = ctx.data(|d| d.get_temp::<PathBuf>(asked_id));
+                if asked.as_ref() != Some(&p) || !save_blocker(state).is_empty() {
+                    state.send_message_err("圖已經換了，沒有復原");
+                    return;
+                }
+                let restored = store
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("找不到放原圖的資料夾"))
+                    .and_then(|dir| crate::originals::restore(dir, &p));
+                match restored {
+                    Ok(()) => {
+                        state.send_message_info("已復原成原圖");
+                        state.edit_state = Default::default();
+                        state.skip_saved_edits = Some(p.clone());
+                        state.reload();
+                    }
+                    Err(e) => state.send_message_err(&format!("復原失敗：{e:#}")),
+                }
+            },
+        );
+
         let writable = FileEncoder::for_path(&p, &encoders).is_some() || jpeg_lossless;
         let format = p
             .extension()
             .map(|e| e.to_string_lossy().to_uppercase())
             .unwrap_or_default();
+        let why_not = if !writable {
+            format!("沒辦法寫入 {format} 檔，請用「另存新檔」")
+        } else if !ready {
+            not_ready.to_string()
+        } else {
+            "還沒有編輯".to_string()
+        };
+        let can_save = writable && has_edits && ready;
+        let mut save = None;
         if ui
-            .add_enabled(
-                writable && has_edits && ready,
-                Button::new("存檔（覆蓋原檔）"),
-            )
-            .on_disabled_hover_text(if !writable {
-                format!("沒辦法寫入 {format} 檔，請用「另存新檔」")
-            } else if !ready {
-                not_ready.to_string()
-            } else {
-                "還沒有編輯".to_string()
-            })
+            .add_enabled(can_save, Button::new("存檔（覆蓋原檔）"))
+            .on_disabled_hover_text(&why_not)
             .clicked()
         {
-            ctx.data_mut(|d| d.insert_temp(asked_id, p.clone()));
+            save = Some(false);
+        }
+        if ui
+            .add_enabled(can_save, Button::new("存檔並複製"))
+            .on_hover_text("存好後把圖放進剪貼簿，可以直接貼到 LINE、Discord")
+            .on_disabled_hover_text(&why_not)
+            .clicked()
+        {
+            save = Some(true);
+        }
+        if let Some(copy) = save {
+            ctx.data_mut(|d| {
+                d.insert_temp(asked_id, p.clone());
+                d.insert_temp(copy_id, copy);
+            });
             modal.open();
+        }
+
+        // 有原圖備份才出現
+        let has_backup = match &state.edit_state.simple.backup {
+            Some((path, has)) if *path == p => *has,
+            _ => {
+                let has = store
+                    .as_deref()
+                    .is_some_and(|dir| crate::originals::has_backup(dir, &p));
+                state.edit_state.simple.backup = Some((p.clone(), has));
+                has
+            }
+        };
+        if has_backup
+            && ui
+                .add_enabled(ready, Button::new("復原成原圖"))
+                .on_hover_text("換回第一次用「存檔」覆蓋之前的原圖")
+                .on_disabled_hover_text(not_ready)
+                .clicked()
+        {
+            ctx.data_mut(|d| d.insert_temp(asked_id, p.clone()));
+            restore_modal.open();
         }
     }
 
@@ -1101,30 +1230,42 @@ fn save_section(ui: &mut Ui, state: &mut OculanteState, ctx: &egui::Context) {
 
 // ===== 拉框裁切 =====
 
+/// 先關掉 `which` 的運算，記下原本開著沒有，`resume` 照原樣放回去
+fn pause(edit: &mut crate::image_editing::EditState, which: impl Fn(&ImageOperation) -> bool) {
+    edit.simple.paused.clear();
+    for item in edit.image_op_stack.iter_mut() {
+        if which(&item.operation) {
+            edit.simple.paused.push((item.id, item.active));
+            item.active = false;
+        }
+    }
+}
+
+fn resume(edit: &mut crate::image_editing::EditState) {
+    for (id, active) in edit.simple.paused.drain(..) {
+        if let Some(item) = edit.image_op_stack.iter_mut().find(|item| item.id == id) {
+            item.active = active;
+        }
+    }
+}
+
 /// 開始拉框：已經有裁切就從那個框開始，先把裁切和調大小關掉，看得到整張圖
 pub fn start_crop(state: &mut OculanteState) {
     let edit = &mut state.edit_state;
-    let simple = &mut edit.simple;
-    simple.crop = None;
-    simple.drag = None;
-    simple.paused.clear();
-    for item in edit.image_op_stack.iter_mut() {
-        match item.operation {
-            ImageOperation::Crop(m) => {
-                if item.active && m != [0, 0, 0, 0] {
-                    simple.crop = Some(m.map(|v| v as f32 / 10000.));
-                }
-                simple.paused.push((item.id, item.active));
-                item.active = false;
+    edit.simple.crop = edit
+        .image_op_stack
+        .iter()
+        .find_map(|item| match item.operation {
+            ImageOperation::Crop(m) if item.active && m != [0, 0, 0, 0] => {
+                Some(m.map(|v| v as f32 / 10000.))
             }
-            ImageOperation::Resize { .. } => {
-                simple.paused.push((item.id, item.active));
-                item.active = false;
-            }
-            _ => {}
-        }
-    }
-    simple.cropping = true;
+            _ => None,
+        });
+    edit.simple.drag = None;
+    pause(edit, |op| {
+        matches!(op, ImageOperation::Crop(_) | ImageOperation::Resize { .. })
+    });
+    edit.simple.cropping = true;
     // 整張圖放進視窗
     state.reset_image = true;
 }
@@ -1137,12 +1278,8 @@ pub fn finish_crop(state: &mut OculanteState, apply: bool) {
         .map(|img| (img.width(), img.height()))
         .unwrap_or_default();
     let edit = &mut state.edit_state;
+    resume(edit);
     let simple = &mut edit.simple;
-    for (id, active) in simple.paused.drain(..) {
-        if let Some(item) = edit.image_op_stack.iter_mut().find(|item| item.id == id) {
-            item.active = active;
-        }
-    }
     simple.cropping = false;
     simple.drag = None;
     let crop = simple.crop.take();

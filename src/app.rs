@@ -617,8 +617,8 @@ impl OculanteApp {
             self.state.edit_state.annotate.new_image();
             // 拉框拉到一半換圖：先把暫停的裁切、調大小放回去，不然開著「換圖保留編輯」時
             // 它們會一直關著
-            if self.state.edit_state.simple.cropping {
-                crate::ui::simple_edit::finish_crop(&mut self.state, false);
+            if self.state.edit_state.simple.busy() {
+                crate::ui::simple_edit::cancel_modes(&mut self.state);
             }
             if !self.state.persistent_settings.keep_edits {
                 self.state.edit_state = Default::default();
@@ -1150,9 +1150,9 @@ impl eframe::App for OculanteApp {
             && state.current_image.is_some()
         {
             edit_ui(ui, state);
-        } else if state.edit_state.simple.cropping {
-            // 面板關了，拉到一半的裁切框取消，下次打開重算
-            crate::ui::simple_edit::finish_crop(state, false);
+        } else if state.edit_state.simple.busy() {
+            // 面板關了，拉到一半的裁切框、梯形校正取消，下次打開重算
+            crate::ui::simple_edit::cancel_modes(state);
             state.edit_state.simple.changed = true;
         }
 
@@ -1238,7 +1238,7 @@ impl eframe::App for OculanteApp {
                     ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::Escape));
                 let busy = state.window_was_open
                     || egui::Popup::is_any_open(ctx)
-                    || state.edit_state.simple.cropping
+                    || state.edit_state.simple.busy()
                     || state.edit_state.annotate.grab;
                 if crate::utils::escape_leaves_fullscreen(fullscreen, escape, busy) {
                     toggle_fullscreen(ctx, state);
