@@ -1210,6 +1210,17 @@ pub fn clipboard_copy(img: &DynamicImage) {
     }
 }
 
+/// 把圖放進剪貼簿，失敗時說為什麼
+pub fn clipboard_set_image(img: &DynamicImage) -> anyhow::Result<()> {
+    let rgba = img.to_rgba8();
+    Clipboard::new()?.set_image(arboard::ImageData {
+        width: img.width() as usize,
+        height: img.height() as usize,
+        bytes: std::borrow::Cow::Borrowed(rgba.as_raw()),
+    })?;
+    Ok(())
+}
+
 pub fn clipboard_copy_path(path: &Path) {
     if let Ok(clipboard) = &mut Clipboard::new() {
         let _ = clipboard.set_text(path.display().to_string());

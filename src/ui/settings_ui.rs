@@ -232,6 +232,10 @@ pub fn settings_ui(ctx: &Context, state: &mut OculanteState) {
                                     }, ui);
 
 
+                                    configuration_item_ui("原圖備份", "簡單編輯「存檔」覆蓋前留的原圖，可以在編輯面板「復原成原圖」。清掉後就不能復原了。", |ui| {
+                                        originals_ui(ui);
+                                    }, ui);
+
                                     configuration_item_ui("前往 GitHub 專案頁", "看原始碼、許願新功能或回報問題（這是本機改版，問題請先確認官方版也有）。", |ui| {
                                         if ui.link("Check it out!").on_hover_text("https://github.com/woelper/oculante").clicked() {
                                             _ = open::that("https://github.com/woelper/oculante");
@@ -455,6 +459,58 @@ pub fn settings_ui(ctx: &Context, state: &mut OculanteState) {
 
             });
     state.settings_enabled = settings_enabled;
+}
+
+/// 原圖備份占多少空間、開資料夾、全部清掉（按兩次才清）
+fn originals_ui(ui: &mut Ui) {
+    let Some(dir) = crate::originals::store_dir() else {
+        ui.label("找不到放原圖的資料夾");
+        return;
+    };
+    // 每兩秒重算一次，不用每一格都去讀資料夾
+    let usage_id = egui::Id::new("originals_usage");
+    let now = ui.input(|i| i.time);
+    let usage = match ui.data(|d| d.get_temp::<(f64, usize, u64)>(usage_id)) {
+        Some((at, n, size)) if now - at < 2. => (n, size),
+        _ => {
+            let (n, size) = crate::originals::usage(&dir);
+            ui.data_mut(|d| d.insert_temp(usage_id, (now, n, size)));
+            (n, size)
+        }
+    };
+    let confirm_id = egui::Id::new("originals_confirm_clear");
+    let confirming = ui.data(|d| d.get_temp::<bool>(confirm_id)).unwrap_or(false);
+    ui.vertical(|ui| {
+        ui.label(format!(
+            "{} 張，共 {}",
+            usage.0,
+            crate::originals::human_size(usage.1)
+        ));
+        ui.horizontal(|ui| {
+            if ui.button("開啟資料夾").clicked() {
+                _ = std::fs::create_dir_all(&dir);
+                let dir = dir.clone();
+                std::thread::spawn(move || {
+                    _ = open::that(dir);
+                });
+            }
+            let text = if confirming { "確定清掉？再按一次" } else { "全部清掉" };
+            if ui.add_enabled(usage.0 > 0, egui::Button::new(text)).clicked() {
+                if confirming {
+                    match crate::originals::clear(&dir) {
+                        Ok(n) => log::info!("清掉 {n} 張原圖備份"),
+                        Err(e) => log::warn!("原圖備份沒清乾淨：{e:#}"),
+                    }
+                    ui.data_mut(|d| {
+                        d.remove_temp::<(f64, usize, u64)>(usage_id);
+                        d.insert_temp(confirm_id, false);
+                    });
+                } else {
+                    ui.data_mut(|d| d.insert_temp(confirm_id, true));
+                }
+            }
+        });
+    });
 }
 
 fn keybinding_ui(state: &mut OculanteState, ui: &mut Ui) {

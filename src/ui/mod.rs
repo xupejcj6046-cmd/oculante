@@ -844,16 +844,19 @@ pub mod window_id {
     pub const DELETE: &str = "delete";
     /// The question before a file is overwritten
     pub const OVERWRITE: &str = "overwrite";
+    /// 復原成原圖前的提問
+    pub const RESTORE: &str = "restore_original";
 }
 
 /// All of `window_id`
-const WINDOWS: [&str; 6] = [
+const WINDOWS: [&str; 7] = [
     window_id::OPEN,
     window_id::SAVE,
     window_id::SAVE_PALETTE,
     window_id::LUT,
     window_id::DELETE,
     window_id::OVERWRITE,
+    window_id::RESTORE,
 ];
 
 /// Whether a window or a question is open over the image: keys meant for the image are left to

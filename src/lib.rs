@@ -19,6 +19,8 @@ pub(crate) mod file_encoder;
 pub(crate) mod file_sort;
 // With file_open the system file dialog replaces the built-in browser, what only
 // the browser uses is unused then
+pub(crate) mod adjust;
+pub(crate) mod originals;
 pub(crate) mod annotate;
 #[cfg_attr(feature = "file_open", allow(dead_code))]
 pub(crate) mod filebrowser;
