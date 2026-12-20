@@ -151,21 +151,24 @@ pub fn over_image(width: f32) -> (Stroke, Stroke) {
 }
 
 /// Windows and the panels at the sides
-pub const PANEL: ThemedColor = ThemedColor::new(hsl(0, 0, 10), hsl(0, 0, 100));
+pub const PANEL: ThemedColor = ThemedColor::new(Color32::from_rgb(37, 37, 39), Color32::from_rgb(245, 245, 246));
 /// What is sunk into a panel: its sections, the list of files, text fields and scroll bars
 pub const FIELD: ThemedColor = ThemedColor::new(hsl(0, 0, 5), hsl(0, 0, 86));
 /// A card on a panel, one for each edit and annotation
-pub const CARD: ThemedColor = ThemedColor::new(hsl(0, 0, 13), hsl(0, 0, 93));
-pub const BUTTON: ThemedColor = ThemedColor::new(hsl(0, 0, 15), hsl(0, 0, 95));
-pub const BUTTON_HOVER: ThemedColor = ThemedColor::new(hsl(0, 0, 20), hsl(0, 0, 92));
-pub const BUTTON_PRESSED: ThemedColor = ThemedColor::new(hsl(0, 0, 20), hsl(0, 0, 92));
-pub const TEXT: ThemedColor = ThemedColor::new(hsl(0, 0, 80), hsl(0, 0, 20));
-
-// The colours the person can pick start as these. They are kept as bytes in the settings and
-// compared with what was saved. About hsl(342, 100, 50) and hsl(200, 100, 50), and about
-// hsl(0, 0, 12) and hsl(0, 0, 78): the light theme swaps them for the second until one is picked.
-pub const DEFAULT_ACCENT: [u8; 3] = [255, 0, 75];
-pub const LIGHT_THEME_ACCENT: [u8; 3] = [0, 170, 255];
+pub const CARD: ThemedColor = ThemedColor::new(hsl(0, 0, 18), hsl(0, 0, 92));
+pub const BUTTON: ThemedColor = ThemedColor::new(hsl(0, 0, 22), hsl(0, 0, 88));
+pub const BUTTON_HOVER: ThemedColor = ThemedColor::new(hsl(0, 0, 28), hsl(0, 0, 82));
+pub const BUTTON_PRESSED: ThemedColor = ThemedColor::new(hsl(0, 0, 34), hsl(0, 0, 75));
+pub const TEXT: ThemedColor = ThemedColor::new(Color32::from_rgb(242, 242, 242), Color32::from_rgb(36, 36, 38));
+pub const SECONDARY: ThemedColor = ThemedColor::new(Color32::from_rgb(189, 189, 194), Color32::from_rgb(96, 96, 103));
+pub const BAR: Color32 = Color32::from_rgba_premultiplied(29, 29, 31, 230);
+pub fn bar_highlight(dark: bool, pressed: bool) -> Color32 {
+    let alpha = if pressed { 46 } else { 26 };
+    if dark { Color32::from_white_alpha(alpha) } else { Color32::from_black_alpha(alpha) }
+}
+pub const CLOSE_HOVER: Color32 = Color32::from_rgb(196, 43, 28);
+pub const DEFAULT_ACCENT: [u8; 3] = [232, 182, 106];
+pub const LIGHT_THEME_ACCENT: [u8; 3] = [146, 87, 0];
 pub const DEFAULT_BACKGROUND: [u8; 3] = [30, 30, 30];
 pub const LIGHT_THEME_BACKGROUND: [u8; 3] = [200, 200, 200];
 
@@ -288,6 +291,7 @@ pub(super) fn egui_follows_us(ctx: &Context, style: &mut Style, accent: Color32)
     ctx.data_mut(|data| data.insert_temp(accent_id(), accent));
     let dark = style.visuals.dark_mode;
     let v = &mut style.visuals;
+    v.weak_text_color = Some(SECONDARY.in_theme(dark));
     v.panel_fill = PANEL.in_theme(dark);
     v.window_fill = PANEL.in_theme(dark);
     v.extreme_bg_color = FIELD.in_theme(dark);
@@ -339,8 +343,8 @@ mod tests {
         }
         assert_eq!(RED, Color32::from_rgb(255, 77, 77));
         assert_eq!(YELLOW, Color32::from_rgb(255, 204, 0));
-        assert_eq!(TEXT.in_theme(true), Color32::from_gray(204));
-        assert_eq!(TEXT.in_theme(false), Color32::from_gray(51));
+        assert_eq!(TEXT.in_theme(true), Color32::from_rgb(242, 242, 242));
+        assert_eq!(TEXT.in_theme(false), Color32::from_rgb(36, 36, 38));
     }
 
     #[test]
@@ -367,10 +371,22 @@ mod tests {
     }
 
     /// What was selected in a menu had gray text on the red accent, hard to read.
+    /// 按鈕、卡片要跟面板底色分得開，不然看起來像一般文字
+    #[test]
+    fn buttons_and_cards_stand_out_from_the_panel() {
+        for dark in [true, false] {
+            let level = |c: ThemedColor| c.in_theme(dark).g() as i32;
+            let step = |a, b| (level(a) - level(b)).abs();
+            assert!(step(BUTTON, PANEL) >= 15, "按鈕 dark={dark}");
+            assert!(step(CARD, PANEL) >= 8, "卡片 dark={dark}");
+            assert!(step(BUTTON_HOVER, BUTTON) >= 12 && step(BUTTON_PRESSED, BUTTON_HOVER) >= 12);
+        }
+    }
+
     /// Stoppedpuma's design has the red on #3D0A19.
     #[test]
     fn what_is_selected_has_the_accent_on_a_shade_of_it() {
-        let red = DEFAULT_ACCENT.to_color32();
+        let red = Color32::from_rgb(255, 0, 75);
         assert_eq!(
             selected_colors(red, true),
             (Color32::from_hex("#3D0A19").unwrap(), red)
@@ -378,6 +394,8 @@ mod tests {
         // any accent reads on its shade, in both themes
         for accent in [
             red,
+            Color32::from_rgb(0, 170, 255),
+            DEFAULT_ACCENT.to_color32(),
             LIGHT_THEME_ACCENT.to_color32(),
             Color32::from_rgb(255, 204, 0),
             Color32::from_rgb(20, 40, 160),
@@ -398,7 +416,7 @@ mod tests {
             }
         }
         // the blue of the light theme gets darker to read on its light shade
-        let (background, text) = selected_colors(LIGHT_THEME_ACCENT.to_color32(), false);
+        let (background, text) = selected_colors(Color32::from_rgb(0, 170, 255), false);
         assert!(
             background.r() > 180 && text.b() < 255,
             "{background:?} {text:?}"

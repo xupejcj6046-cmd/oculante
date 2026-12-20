@@ -3,7 +3,7 @@ use crate::appstate::OculanteState;
 use crate::image_editing::{start_from, with_pixels};
 use image::GenericImageView;
 
-pub fn edit_ui(ui: &mut egui::Ui, state: &mut OculanteState) {
+pub fn edit_ui(ui: &mut egui::Ui, state: &mut OculanteState, popup_was_open: bool) {
     let ctx_owned = ui.ctx().clone();
     let ctx = &ctx_owned;
     // A flag to indicate that the image needs to be rebuilt
@@ -30,12 +30,14 @@ pub fn edit_ui(ui: &mut egui::Ui, state: &mut OculanteState) {
         .unwrap_or_default();
     state.edit_state.annotate.prepare(original);
 
+    let max_width = (ui.available_width() - 80.).clamp(0., 500.);
     egui::Panel::right("editing")
         .default_size(PANEL_WIDTH)
-        .min_size(100.)
-        .max_size(500.)
+        .min_size(212.)
+        .max_size(max_width)
         .show_separator_line(true)
         .show(ui, |ui| {
+            ui.spacing_mut().item_spacing = vec2(6., 6.);
             // 工具列的轉向改了編輯
             if std::mem::take(&mut state.edit_state.simple.changed) {
                 image_changed = true;
@@ -59,7 +61,8 @@ pub fn edit_ui(ui: &mut egui::Ui, state: &mut OculanteState) {
             }
             let mapping = crate::annotate::Mapping::new(&state.edit_state.image_op_stack, original);
             // Escape to close the file manager does not deselect what is selected
-            let window_open = state.window_was_open || crate::ui::window_open(ctx, state);
+            let window_open = popup_was_open || state.window_was_open || crate::ui::window_open(ctx, state)
+                || egui::Popup::is_any_open(ctx);
             match crate::annotate::annotations_mut(&mut state.edit_state.image_op_stack) {
                 // the keys the annotations use are taken, the others go to the shortcuts
                 Some(annotations) => crate::ui::annotate::canvas_ui(

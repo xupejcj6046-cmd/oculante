@@ -58,6 +58,7 @@ pub struct PersistentSettings {
     /// How many recent images to keep track of
     pub max_recents: u8,
     pub show_scrub_bar: bool,
+    pub pin_controls: bool,
     pub wrap_folder: bool,
     /// Whether to keep the image edit stack
     pub keep_edits: bool,
@@ -113,6 +114,7 @@ impl Default for PersistentSettings {
             cache_memory: CacheMemory::Auto,
             max_recents: 12,
             show_scrub_bar: Default::default(),
+            pin_controls: false,
             wrap_folder: true,
             keep_edits: Default::default(),
             title_format: "{APP} | {VERSION} | {FULLPATH}".into(),
@@ -267,4 +269,20 @@ impl Default for DecoderSettings {
             color_management: true,
         }
     }
+}
+
+#[test]
+fn old_viewer_settings_default_to_auto_hide() {
+    let mut old = serde_json::to_value(PersistentSettings::default()).unwrap();
+    old.as_object_mut().unwrap().remove("pin_controls");
+    old["borderless"] = true.into();
+    old["accent_color_is_custom"] = true.into();
+    old["accent_color"] = serde_json::json!([20, 40, 160]);
+    let mut settings: PersistentSettings = serde_json::from_value(old).unwrap();
+    assert!(!settings.pin_controls);
+    assert!(settings.borderless && settings.accent_color_is_custom);
+    assert_eq!(settings.accent_color, [20, 40, 160]);
+    settings.pin_controls = true;
+    let saved = serde_json::to_string(&settings).unwrap();
+    assert!(serde_json::from_str::<PersistentSettings>(&saved).unwrap().pin_controls);
 }

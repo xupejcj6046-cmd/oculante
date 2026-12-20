@@ -680,7 +680,7 @@ pub fn save_edited(
 
 fn section(ui: &mut Ui, title: &str) {
     ui.add_space(8.);
-    ui.label(RichText::new(title).strong());
+    ui.label(RichText::new(title).strong().size(15.));
     ui.add_space(2.);
 }
 
@@ -705,9 +705,11 @@ pub fn simple_edit_ui(
     let mut jump_save = false;
     ui.horizontal(|ui| {
         ui.heading("編輯圖片");
-        if ui.button("存檔選項").on_hover_text("跳到存檔區，不會直接覆蓋圖片").clicked() {
-            jump_save = true;
-        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui.button("存檔選項").on_hover_text("跳到存檔區，不會直接覆蓋圖片").clicked() {
+                jump_save = true;
+            }
+        });
     });
 
     // 分頁，換圖也記得在哪一頁
@@ -723,7 +725,7 @@ pub fn simple_edit_ui(
                 if on {
                     label = label.color(text);
                 }
-                let mut button = Button::new(label).min_size(vec2(0., 30.));
+                let mut button = Button::new(label).min_size(vec2(0., 32.));
                 if on {
                     button = button.fill(fill);
                 }
@@ -985,6 +987,7 @@ pub fn image_file(state: &OculanteState) -> Option<PathBuf> {
 
 fn save_section(ui: &mut Ui, state: &mut OculanteState, ctx: &egui::Context) {
     section(ui, "存檔");
+    ui.label(RichText::new("覆蓋原檔前會先請你確認。另存新檔可保留目前的檔案。").small().weak());
     let plan = lossless_plan(state);
     // 進階面板對 JPEG 會自動放一個沒裁東西的裁切，不算編輯
     let has_edits = state.edit_state.image_op_stack.iter().any(|item| {

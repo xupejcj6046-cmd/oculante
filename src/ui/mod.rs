@@ -1,6 +1,5 @@
-const ICON_SIZE: f32 = 24. * 0.8;
-pub const BUTTON_HEIGHT_LARGE: f32 = 35.;
-pub const BUTTON_HEIGHT_SMALL: f32 = 24.;
+pub(crate) mod overlay;
+pub const BUTTON_HEIGHT_LARGE: f32 = 32.;
 pub const PANEL_WIDTH: f32 = 260.0;
 
 mod info_ui;
@@ -8,7 +7,7 @@ pub use info_ui::info_ui;
 mod settings_ui;
 pub use settings_ui::settings_ui;
 mod top_bar;
-pub use top_bar::*;
+pub(crate) use top_bar::open_picture;
 mod edit_ui;
 pub use edit_ui::edit_ui;
 pub(crate) mod simple_edit;
@@ -103,12 +102,8 @@ pub trait EguiExt {
 }
 
 impl EguiExt for Ui {
-    fn get_rounding(&self, height: f32) -> u8 {
-        if height > 25. {
-            self.style().visuals.widgets.inactive.corner_radius.ne * 2
-        } else {
-            self.style().visuals.widgets.inactive.corner_radius.ne
-        }
+    fn get_rounding(&self, _height: f32) -> u8 {
+        self.style().visuals.widgets.inactive.corner_radius.ne
     }
 
     fn styled_checkbox(&mut self, checked: &mut bool, text: impl Into<WidgetText>) -> Response {
@@ -224,7 +219,7 @@ impl EguiExt for Ui {
         let icon = icon.unwrap_or_default();
 
         let spacing = if icon.is_empty() { "" } else { "       " };
-        self.spacing_mut().button_padding = Vec2::new(0., 10.);
+        self.spacing_mut().button_padding = Vec2::new(6., 4.);
 
         let r = self.menu_button(format!("{spacing}{description}"), add_contents);
 
@@ -469,25 +464,6 @@ pub fn tooltip(r: Response, tooltip: &str, hotkey: &str, _ui: &mut Ui) -> Respon
 }
 
 // TODO redo as impl UI
-pub fn unframed_button(text: impl Into<String>, ui: &mut Ui) -> Response {
-    ui.add(egui::Button::new(RichText::new(text).size(ICON_SIZE)).frame(false))
-}
-
-pub fn unframed_button_colored(text: impl Into<String>, is_colored: bool, ui: &mut Ui) -> Response {
-    if is_colored {
-        ui.add(
-            egui::Button::new(
-                RichText::new(text)
-                    .size(ICON_SIZE)
-                    .color(accent_color(ui.ctx())),
-            )
-            .frame(false),
-        )
-    } else {
-        ui.add(egui::Button::new(RichText::new(text).size(ICON_SIZE)).frame(false))
-    }
-}
-
 pub fn scrubber_ui(state: &mut OculanteState, ui: &mut Ui) {
     let len = state.scrubber.len().saturating_sub(1);
     if ui
@@ -495,16 +471,12 @@ pub fn scrubber_ui(state: &mut OculanteState, ui: &mut Ui) {
         .changed()
     {
         let p = state.scrubber.set(state.scrubber.index);
-        state.current_path = Some(p.clone());
-        state.player.load(&p);
+        state.load(&p);
     }
 }
 
-/// An area that can be dragged by a user to move the window
-pub fn drag_area(ui: &mut Ui, state: &mut OculanteState) {
-    // There is no mouse position to move the window with
-    #[cfg(any(target_os = "netbsd", target_os = "freebsd"))]
-    let _ = &state;
+/// 無框視窗的空白拖曳區，呼叫端已扣除按鈕。
+fn drag_area(ui: &mut Ui) {
     let r = ui.interact(
         ui.available_rect_before_wrap(),
         Id::new("drag"),
@@ -517,8 +489,7 @@ pub fn drag_area(ui: &mut Ui, state: &mut OculanteState) {
             .send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
     }
     #[cfg(not(any(target_os = "netbsd", target_os = "freebsd")))]
-    if state.persistent_settings.borderless {
-
+    {
         if r.dragged() {
             ui.ctx().request_repaint();
             let position = Mouse::get_mouse_position();
@@ -675,7 +646,11 @@ const WINDOWS: [&str; 7] = [
 /// Whether a window or a question is open over the image: keys meant for the image are left to
 /// it then
 pub fn window_open(ctx: &egui::Context, state: &OculanteState) -> bool {
-    state.settings_enabled || WINDOWS.iter().any(|id| is_popup_open(ctx, Id::new(*id)))
+    state.settings_enabled || dialog_open(ctx)
+}
+
+pub(crate) fn dialog_open(ctx: &egui::Context) -> bool {
+    WINDOWS.iter().any(|id| is_popup_open(ctx, Id::new(*id)))
 }
 
 pub struct Modal {
@@ -756,24 +731,39 @@ impl Modal {
     }
 }
 
-pub fn show_delete_confirmation_modal(ctx: &egui::Context, state: &mut OculanteState) {
-    let Some(name) = state
-        .current_path
-        .as_ref()
-        .and_then(|p| p.file_name())
-        .map(|s| s.to_string_lossy().into_owned())
-    else {
-        return;
-    };
+/// 畫面上看到的就是這個檔案。打不開的圖沒有畫面，只顯示檔名和原因，一樣可以刪。
+fn on_screen(state: &OculanteState, path: &std::path::Path) -> bool {
+    state.current_image.is_none() || state.shown_path.as_deref() == Some(path)
+}
 
-    Modal::new(window_id::DELETE, ctx).show(delete_question(&name, DELETE_TO_TRASH), |_| {
-        delete_file(state);
-    });
+pub fn show_delete_confirmation_modal(ctx: &egui::Context, state: &mut OculanteState) {
+    let id = Id::new("delete_target");
+    let Some(path) = ctx.data(|d| d.get_temp::<std::path::PathBuf>(id)) else { return };
+    let modal = Modal::new(window_id::DELETE, ctx);
+    if state.current_path.as_ref() != Some(&path) || !on_screen(state, &path) {
+        modal.close();
+    } else {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        modal.show(delete_question(&name, DELETE_TO_TRASH), |_| {
+            delete_file(state);
+        });
+    }
+    if !is_popup_open(ctx, Id::new(window_id::DELETE)) {
+        ctx.data_mut(|d| d.remove::<std::path::PathBuf>(id));
+    }
 }
 
 pub fn request_delete_current_file(ctx: &egui::Context, state: &mut OculanteState) {
-    if state.current_path.is_some() {
-        Modal::new(window_id::DELETE, ctx).open();
+    if dialog_open(ctx) {
+        return;
+    }
+    if let Some(path) = &state.current_path {
+        if path.is_dir() {
+            state.send_message_err("這是資料夾，不是圖片，不能從這裡刪除");
+        } else if state.is_loaded && on_screen(state, path) {
+            ctx.data_mut(|d| d.insert_temp(Id::new("delete_target"), path.clone()));
+            Modal::new(window_id::DELETE, ctx).open();
+        }
     } else {
         delete_file(state);
     }

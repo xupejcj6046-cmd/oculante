@@ -643,7 +643,17 @@ fn send_with_prediction(
                 }
 
                 // a loader that does not know the play count, the animation loops
-                if animation_frames > 0 && !end_sent {
+                // 有些格式在別的執行緒解碼，或只丟掉壞的格子，失敗時一格都沒有。
+                // 不說出來的話會一直停在載入中，也不能刪。
+                if animation_frames == 0 {
+                    _ = message_sender.send(Message::LoadError {
+                        load,
+                        missing: false,
+                        text: format!("無法開啟 {}\n沒有解出任何圖片", path.display()),
+                        path,
+                    });
+                    request_repaint();
+                } else if !end_sent {
                     debug!("Animation decoded, {animation_frames} frames");
                     _ = texture_sender.send(Frame::AnimationEnd(None));
                     request_repaint();
@@ -1502,11 +1512,8 @@ pub fn set_title(ctx: &egui::Context, state: &mut OculanteState) {
         .replacen("{FULLPATH}", &format!("{}", p.display()), 10)
         .replacen(
             "{NUM}",
-            &format!(
-                "{}/{}",
-                state.scrubber.index + 1,
-                state.scrubber.entries.len()
-            ),
+            &state.folder_position().map(|(index, total)| format!("{index}/{total}"))
+                .unwrap_or_default(),
             10,
         )
         .replacen(
@@ -2072,10 +2079,17 @@ fn load_error_tells_a_deleted_file_from_an_offline_folder() {
     std::fs::create_dir_all(&dir).unwrap();
     let broken = dir.join("broken.jpg");
     std::fs::write(&broken, b"not a picture").unwrap();
+    // 這兩種解碼失敗時沒有回報錯誤，只是一格都沒送
+    let broken_jxl = dir.join("broken.jxl");
+    std::fs::write(&broken_jxl, b"not a picture").unwrap();
+    let broken_gif = dir.join("broken.gif");
+    std::fs::write(&broken_gif, b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff\x77").unwrap();
     for (path, expected) in [
         (dir.join("deleted.jpg"), true),
         (dir.join("offline").join("a.jpg"), false),
         (broken, false),
+        (broken_jxl, false),
+        (broken_gif, false),
     ] {
         let (image_sender, _images) = mpsc::channel();
         let (message_sender, messages) = mpsc::channel();

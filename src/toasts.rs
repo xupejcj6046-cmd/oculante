@@ -104,12 +104,20 @@ impl Toasts {
     }
 
     fn push(&mut self, text: impl Into<String>, level: ToastLevel) -> ToastHandle<'_> {
+        let text = text.into();
+        if let Some(index) = self.items.iter().position(|t| t.text == text && t.level == level) {
+            let toast = &mut self.items[index];
+            toast.closing = false;
+            toast.total = Some(level.default_duration());
+            toast.remaining = toast.total;
+            return ToastHandle { toast };
+        }
         let id = self.next_id;
         self.next_id += 1;
         let secs = Some(level.default_duration());
         self.items.push(Toast {
             id,
-            text: text.into(),
+            text,
             level,
             total: secs,
             remaining: secs,
@@ -139,13 +147,13 @@ impl Toasts {
     }
 
     /// Draws and animates all active toasts. Call this once per frame.
-    pub fn show(&mut self, ctx: &Context) {
+    pub fn show(&mut self, ctx: &Context, screen: Rect) {
         if self.items.is_empty() {
             return;
         }
 
         let dt = ctx.input(|i| i.stable_dt).min(0.1);
-        let screen = ctx.content_rect();
+        let width = WIDTH.min((screen.width() - 2. * MARGIN).max(100.));
         let style = ctx.style_of(ctx.theme());
 
         let (mut cursor_y, top_down) = match self.anchor {
@@ -154,7 +162,7 @@ impl Toasts {
         };
         let right_aligned = matches!(self.anchor, Anchor::TopRight | Anchor::BottomRight);
         let x = if right_aligned {
-            screen.right() - MARGIN - WIDTH
+            screen.right() - MARGIN - width
         } else {
             screen.left() + MARGIN
         };
@@ -178,10 +186,11 @@ impl Toasts {
                 .order(Order::Foreground)
                 .movable(false)
                 .fade_in(false)
+                .constrain_to(screen)
                 .fixed_pos(pos)
                 .show(ctx, |ui| {
                     ui.set_opacity(eased);
-                    ui.set_width(WIDTH);
+                    ui.set_width(width);
                     let close_clicked = draw_toast(ui, toast, &style);
                     let card = ui.min_rect();
                     (close_clicked, ui.rect_contains_pointer(card), card.height())
@@ -192,6 +201,9 @@ impl Toasts {
                 toast.closing = true;
             }
 
+            if toast.closing || toast.shown < 1. || (!hovered && toast.remaining.is_some()) {
+                ctx.request_repaint();
+            }
             if toast.closing {
                 toast.shown -= dt / DISAPPEAR_SECS;
             } else {
@@ -213,8 +225,6 @@ impl Toasts {
         }
 
         self.items.retain(|t| !(t.closing && t.shown <= 0.0));
-
-        ctx.request_repaint();
     }
 }
 
@@ -241,9 +251,8 @@ fn draw_toast(ui: &mut Ui, toast: &Toast, style: &Style) -> bool {
 
     Frame::new()
         .fill(bg)
-        .corner_radius(CornerRadius::same(8))
+        .corner_radius(CornerRadius::same(4))
         .stroke(Stroke::new(1.0, selected_fill))
-        .shadow(style.visuals.window_shadow)
         .inner_margin(Margin::symmetric(12, 10))
         .show(ui, |ui| {
             let row_w = ui.available_width();
@@ -320,4 +329,17 @@ fn draw_toast(ui: &mut Ui, toast: &Toast, style: &Style) -> bool {
         });
 
     close_clicked
+}
+
+#[test]
+fn repeated_errors_refresh_one_card_without_losing_other_messages() {
+    let mut toasts = Toasts::default();
+    toasts.error("寫入失敗");
+    toasts.items[0].closing = true;
+    toasts.warning("空間不足");
+    toasts.error("寫入失敗");
+    assert_eq!(toasts.items.len(), 2);
+    assert!(!toasts.items[0].closing);
+    assert_eq!(toasts.items[0].remaining, Some(ToastLevel::Error.default_duration()));
+    assert_eq!(toasts.items[1].level, ToastLevel::Warning);
 }

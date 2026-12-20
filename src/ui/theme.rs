@@ -52,24 +52,28 @@ pub fn apply_theme(state: &mut OculanteState, ctx: &Context) {
     if !settings.background_color_is_custom && settings.background_color == background[0] {
         settings.background_color = background[1];
     }
-    if !settings.accent_color_is_custom && settings.accent_color == accent[0] {
+    if !settings.accent_color_is_custom
+        && [accent[0], [255, 0, 75], [0, 170, 255]].contains(&settings.accent_color)
+    {
         settings.accent_color = accent[1];
     }
     style.interaction.tooltip_delay = 0.0;
-    style.spacing.icon_width = 20.;
+    style.spacing.icon_width = 18.;
+    style.visuals.window_corner_radius = CornerRadius::same(4);
+    style.visuals.menu_corner_radius = CornerRadius::same(4);
     style.spacing.window_margin = 5.0.into();
     style.spacing.item_spacing = vec2(8., 6.);
     style.spacing.icon_width_inner = style.spacing.icon_width / 1.5;
-    style.spacing.interact_size.y = BUTTON_HEIGHT_SMALL;
+    style.spacing.interact_size.y = BUTTON_HEIGHT_LARGE;
 
     // button rounding
-    style.visuals.widgets.inactive.corner_radius = CornerRadius::same(4);
-    style.visuals.widgets.active.corner_radius = CornerRadius::same(4);
-    style.visuals.widgets.hovered.corner_radius = CornerRadius::same(4);
+    style.visuals.widgets.inactive.corner_radius = CornerRadius::same(3);
+    style.visuals.widgets.active.corner_radius = CornerRadius::same(3);
+    style.visuals.widgets.hovered.corner_radius = CornerRadius::same(3);
 
     style.text_styles.get_mut(&TextStyle::Body).unwrap().size = 15.;
     style.text_styles.get_mut(&TextStyle::Button).unwrap().size = 15.;
-    style.text_styles.get_mut(&TextStyle::Small).unwrap().size = 12.;
+    style.text_styles.get_mut(&TextStyle::Small).unwrap().size = 14.;
     style.text_styles.get_mut(&TextStyle::Heading).unwrap().size = 18.;
     let accent = state.persistent_settings.accent_color.to_color32();
     egui_follows_us(ctx, &mut style, accent);

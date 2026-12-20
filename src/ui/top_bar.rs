@@ -2,19 +2,6 @@ use super::*;
 use crate::appstate::OculanteState;
 use crate::filebrowser::BrowserDir;
 use crate::shortcuts::InputEvent::*;
-use crate::utils::*;
-
-#[cfg(not(any(target_os = "netbsd", target_os = "freebsd")))]
-use egui::*;
-
-/// 工具列上的文字按鈕，選到的用強調色
-fn bar_button(ui: &mut Ui, text: impl Into<String>, selected: bool) -> Response {
-    let mut text = RichText::new(text.into());
-    if selected {
-        text = text.color(accent_color(ui.ctx()));
-    }
-    ui.add(Button::new(text).min_size(vec2(0., BUTTON_HEIGHT_SMALL)))
-}
 
 /// 排序方式：下一張、上一張照這個順序走，跟開檔視窗用同一個設定
 fn sort_menu(ui: &mut Ui, state: &mut OculanteState) {
@@ -55,22 +42,22 @@ enum WindowButton {
 }
 
 /// 跟 Windows 標題列一樣的最小化、最大化／還原、關閉按鈕，用線畫，不靠圖示字型
-fn window_button(ui: &mut Ui, kind: WindowButton) -> Response {
-    let size = vec2(ICON_SIZE * 1.6, ICON_SIZE * 1.4);
+fn window_button(ui: &mut Ui, kind: WindowButton, dark: bool) -> Response {
+    let size = vec2(32., 32.);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-    let visuals = ui.style().interact(&response);
+
     if response.hovered() {
         let fill = if kind == WindowButton::Close {
-            RED
+            CLOSE_HOVER
         } else {
-            visuals.weak_bg_fill
+            bar_highlight(dark, false)
         };
         ui.painter().rect_filled(rect, 0., fill);
     }
     let color = if response.hovered() && kind == WindowButton::Close {
         WHITE
     } else {
-        visuals.fg_stroke.color
+        TEXT.in_theme(dark)
     };
     let stroke = Stroke::new(1., color);
     let c = rect.center();
@@ -106,9 +93,9 @@ fn window_button(ui: &mut Ui, kind: WindowButton) -> Response {
 }
 
 /// 沒有系統標題列時，工具列右上角畫最小化、最大化／還原、關閉
-fn window_buttons(ui: &mut Ui, ctx: &Context) {
+pub(super) fn window_buttons(ui: &mut Ui, ctx: &Context, dark: bool) {
     let maximized = ctx.input(|i| i.viewport().maximized).unwrap_or(false);
-    if window_button(ui, WindowButton::Minimize)
+    if window_button(ui, WindowButton::Minimize, dark)
         .on_hover_text("最小化")
         .clicked()
     {
@@ -119,10 +106,10 @@ fn window_buttons(ui: &mut Ui, ctx: &Context) {
     } else {
         (WindowButton::Maximize, "最大化")
     };
-    if window_button(ui, kind).on_hover_text(tip).clicked() {
+    if window_button(ui, kind, dark).on_hover_text(tip).clicked() {
         ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
     }
-    if window_button(ui, WindowButton::Close)
+    if window_button(ui, WindowButton::Close, dark)
         .on_hover_text("關閉程式")
         .clicked()
     {
@@ -153,48 +140,6 @@ fn stepped_zoom(cur: f32, up: bool) -> Option<f32> {
     }
 }
 
-fn view_tools(ui: &mut Ui, s: &mut OculanteState, wide: bool) {
-    if bar_button(ui, "看整張", false)
-        .on_hover_text("整張圖片置中顯示，縮放到視窗內")
-        .clicked()
-    {
-        s.reset_image = true;
-    }
-    let cur = s.image_geometry.scale;
-    let mut target = None;
-    if wide {
-        let down = stepped_zoom(cur, false);
-        if ui.add_enabled_ui(down.is_some(), |ui| bar_button(ui, "−", false))
-            .inner.on_hover_text("縮小").clicked()
-        {
-            target = down;
-        }
-    }
-    let pct = cur * 100.;
-    let label = if !cur.is_finite() || cur <= 0. { "—".to_owned() }
-        else if pct >= 10. { format!("{pct:.0}%") }
-        else if pct >= 0.01 { format!("{pct:.2}%") }
-        else { "<0.01%".to_owned() };
-    if bar_button(ui, label, false)
-        .on_hover_text("點一下切回 100%　｜　滾輪以中心縮放")
-        .clicked()
-    {
-        target = Some(1.);
-    }
-    if wide {
-        let up = stepped_zoom(cur, true);
-        if ui.add_enabled_ui(up.is_some(), |ui| bar_button(ui, "＋", false))
-            .inner.on_hover_text("放大").clicked()
-        {
-            target = up;
-        }
-    }
-    if let Some(z) = target {
-        set_zoom(z, None, s);
-        s.reset_image = false;
-    }
-}
-
 #[cfg(test)]
 mod toolbar_zoom_tests {
     use super::stepped_zoom;
@@ -213,392 +158,594 @@ mod toolbar_zoom_tests {
     }
     #[test]
     fn one_zoom_step_each_way_recovers_original() {
-        assert_eq!(stepped_zoom(stepped_zoom(1., true).unwrap(), false), Some(1.));
+        assert_eq!(
+            stepped_zoom(stepped_zoom(1., true).unwrap(), false),
+            Some(1.)
+        );
     }
 }
 
-pub fn main_menu(ui: &mut Ui, state: &mut OculanteState) {
+pub(crate) fn open_picture(ui: &mut Ui, state: &mut OculanteState) {
     let ctx = ui.ctx().clone();
+    state.filebrowser_last_dir = if ctx.input(|i| i.modifiers.shift) {
+        BrowserDir::CurrentImageDir
+    } else {
+        BrowserDir::LastOpenDir
+    };
 
-    ui.horizontal_centered(|ui| {
-        // 右邊留給開啟、選單（和沒有標題列時的最小化、最大化、關閉）
-        let own_buttons = !crate::window_config::has_decorations();
-        let width = ui.available_width();
-        let show_text = width >= 720.;
-        let right_side = (if own_buttons { 230. } else { 94. }) + if show_text { 78. } else { 0. };
-        let room = |ui: &Ui, needed: f32| ui.available_width() - right_side > needed + 38.;
-        let nav = state.scrubber.len() > 1;
-        if nav && room(ui, 74.) {
-            let full = room(ui, 460.);
-            if tooltip(
-                bar_button(ui, if full { format!("{CARET_LEFT} 上一張") } else { CARET_LEFT.to_string() }, false),
-                "上一張　·　Page Up 或滑鼠後退鍵", &lookup(&state.persistent_settings.shortcuts, &PreviousImage), ui,
-            ).clicked() {
-                prev_image(state)
-            }
-            if tooltip(
-                bar_button(ui, if full { format!("下一張 {CARET_RIGHT}") } else { CARET_RIGHT.to_string() }, false),
-                "下一張　·　空白鍵、Page Down 或滑鼠前進鍵", &lookup(&state.persistent_settings.shortcuts, &NextImage), ui,
-            ).clicked() {
-                next_image(state)
-            }
-        }
-        if state.current_image.is_some() {
-            if nav && room(ui, 530.) {
-                ui.label(RichText::new(format!("{} / {}", state.scrubber.index + 1, state.scrubber.len())).weak())
-                    .on_hover_text("目前張數 / 全部張數");
-            }
-            if room(ui, 162.) {
-                if nav { ui.separator(); }
-                let wide = room(ui, 311.);
-                view_tools(ui, state, wide);
-            } else if room(ui, 77.) && bar_button(ui, "看整張", false).clicked() {
-                state.reset_image = true;
-            }
+    #[cfg(feature = "file_open")]
+    browse_for_image_path(state);
+    #[cfg(not(feature = "file_open"))]
+    {
+        use crate::filebrowser::BrowserState;
 
-            if room(ui, 100.) {
-                ui.separator();
-                let editing = state.persistent_settings.edit_enabled;
-                let text = if editing { "收合編輯" } else { "編輯" };
-                if tooltip(
-                    bar_button(ui, format!("{PENCIL_SIMPLE_LINE} {text}"), editing),
-                    "調整、濾鏡、畫圖、裁切與存檔", &lookup(&state.persistent_settings.shortcuts, &EditMode), ui,
-                ).clicked() {
-                    state.persistent_settings.edit_enabled = !editing;
-                }
-            }
-            if room(ui, 62.) && !state.persistent_settings.advanced_edit
-                && ui.add_enabled_ui(simple_edit::can_quick_crop(state), |ui| bar_button(ui, "裁切", false))
-                    .inner.on_hover_text("直接在圖片上拉框，再按「套用裁切」").clicked()
-            {
-                simple_edit::quick_crop(&ctx, state);
-            }
-            if room(ui, 71.) && bar_button(ui, "右轉", false)
-                .on_hover_text("順時針轉 90 度，存檔後才會改到檔案").clicked() {
-                rotate_from_bar(state, true);
-            }
-            if room(ui, 71.) && bar_button(ui, "左轉", false)
-                .on_hover_text("逆時針轉 90 度，存檔後才會改到檔案").clicked() {
-                rotate_from_bar(state, false);
-            }
-            if state.current_path.is_some() && room(ui, 152.) {
-                ui.separator();
-                sort_menu(ui, state);
-            }
-        }
+        let path_override = state.filebrowser_path();
+        BrowserState::check_refresh_entries(ui, state.filebrowser_last_dir, Some(&path_override));
+        ui.ctx()
+            .data_mut(|w| w.insert_temp(Id::new(crate::filebrowser::START_PATH_ID), path_override));
 
-        if state.current_path.is_some() && !state.is_loaded {
-            ui.horizontal(|ui| {
-                ui.add(egui::Spinner::default());
-                if room(ui, 120.) {
-                    ui.label(format!(
-                        "載入中 {}",
-                        state
-                            .current_path
-                            .as_ref()
-                            .map(|p| p.file_name().unwrap_or_default())
-                            .map(|p| p.to_string_lossy().to_string())
-                            .unwrap_or_default()
-                    ));
-                }
-            });
-            ctx.request_repaint();
-        }
-
-        // 不常用的放後面，視窗窄就不顯示
-        if state.current_image.is_some() && room(ui, 40.) {
-            ui.separator();
-            if tooltip(
-                unframed_button_colored(INFO, state.persistent_settings.info_enabled, ui),
-                "圖片資訊",
-                &lookup(&state.persistent_settings.shortcuts, &InfoMode),
-                ui,
-            )
-            .clicked()
-            {
-                state.persistent_settings.info_enabled = !state.persistent_settings.info_enabled;
-            }
-        }
-
-        // 全螢幕一直看得到（Esc 或再按一次離開）
-        if tooltip(
-                unframed_button(ARROWS_OUT_SIMPLE, ui),
-                "全螢幕（Esc 或再按一次離開）",
-                &lookup(&state.persistent_settings.shortcuts, &Fullscreen),
-                ui,
-            )
-            .clicked()
-        {
-            toggle_fullscreen(&ctx, state);
-        }
-
-        if room(ui, 40.)
-            && tooltip(
-                unframed_button_colored(ARROW_LINE_UP, state.always_on_top, ui),
-                "視窗置頂",
-                &lookup(&state.persistent_settings.shortcuts, &AlwaysOnTop),
-                ui,
-            )
-            .clicked()
-        {
-            state.always_on_top = !state.always_on_top;
-            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(if state.always_on_top {
-                egui::WindowLevel::AlwaysOnTop
-            } else {
-                egui::WindowLevel::Normal
-            }));
-        }
-
-        drag_area(ui, state);
-
-        ui.add_space((ui.available_width() - right_side + ICON_SIZE / 2.).max(0.));
-
-        if unframed_button(if show_text { format!("{FOLDER} 開啟") } else { FOLDER.to_owned() }, ui)
-            .on_hover_text("開啟圖片（按住 Shift 從目前圖片的資料夾開始）")
-            .clicked()
-        {
-            state.filebrowser_last_dir = if ctx.input(|i| i.modifiers.shift) {
-                BrowserDir::CurrentImageDir
-            } else {
-                BrowserDir::LastOpenDir
-            };
-
-            #[cfg(feature = "file_open")]
-            browse_for_image_path(state);
-            #[cfg(not(feature = "file_open"))]
-            {
-                use crate::filebrowser::BrowserState;
-
-                let path_override = state.filebrowser_path();
-                BrowserState::check_refresh_entries(
-                    ui,
-                    state.filebrowser_last_dir,
-                    Some(&path_override),
-                );
-                ui.ctx().data_mut(|w| {
-                    w.insert_temp(Id::new(crate::filebrowser::START_PATH_ID), path_override)
-                });
-
-                crate::ui::open_popup(ui.ctx(), Id::new(window_id::OPEN));
-            }
-        }
-
-        draw_hamburger_menu(ui, state);
-
-        // 沒有標題列時，右上角放最小化、最大化／還原、關閉，順序跟 Windows 一樣
-        if own_buttons {
-            ui.add_space(ICON_SIZE / 2.);
-            window_buttons(ui, &ctx);
-        }
-
-        // Display an indication in the top bar to see when/if and how many updates happen
-        #[cfg(debug_assertions)]
-        {
-            let dt = ctx.input(|i| i.stable_dt);
-            let fps = if dt > 0.0 { 1.0 / dt } else { 0.0 };
-            let painter = ctx.layer_painter(egui::LayerId::new(
-                egui::Order::Foreground,
-                Id::new("debug_overlay"),
-            ));
-            let pos = ctx.content_rect().center_bottom() + vec2(-30., -60.);
-            if ctx.has_requested_repaint() {
-                painter.circle(pos, 6., RED, Stroke::NONE);
-            }
-            painter.text(
-                pos + vec2(12., 0.),
-                Align2::LEFT_CENTER,
-                format!("{:.0} fps  pass {}", fps, ctx.cumulative_pass_nr()),
-                FontId::proportional(11.),
-                RED,
-            );
-        }
-    });
+        crate::ui::open_popup(ui.ctx(), Id::new(window_id::OPEN));
+        ctx.request_repaint();
+    }
 }
 
-pub fn draw_hamburger_menu(ui: &mut Ui, state: &mut OculanteState) {
-    let ctx = ui.ctx().clone();
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Action {
+    Open,
+    Prev,
+    Next,
+    Fit,
+    Smaller,
+    Actual,
+    Larger,
+    Edit,
+    Info,
+    Full,
+    More,
+}
+use self::Action::*;
 
-    ui.scope(|ui| {
-        // maybe override font size?
-        ui.style_mut().visuals.button_frame = false;
-        ui.style_mut().visuals.widgets.inactive.expansion = 20.;
-        ui.style_mut().override_text_style = Some(egui::TextStyle::Heading);
+const ROW: [Action; 11] = [
+    Open, Prev, Next, Fit, Smaller, Actual, Larger, Edit, Info, Full, More,
+];
+const FILES: [Action; 3] = [Open, Prev, Next];
+const WINDOW: [Action; 1] = [Full];
+const VIEW: [Action; 5] = [Fit, Smaller, Actual, Larger, Info];
+const EDIT: [Action; 1] = [Edit];
 
-        let menu = if ctx.content_rect().width() >= 720. { format!("{LIST} 更多") } else { LIST.to_owned() };
-        ui.menu_button(RichText::new(menu).size(ICON_SIZE), |ui| {
-            if state.current_image.is_some() {
-                let editing = state.persistent_settings.edit_enabled;
-                if ui.styled_button(if editing { "收合編輯面板" } else { "編輯圖片" }).clicked() {
-                    state.persistent_settings.edit_enabled = !editing;
-                    ui.close();
+pub(super) fn percent(scale: f32) -> String {
+    let pct = scale * 100.;
+    if !scale.is_finite() || scale <= 0. {
+        "—".into()
+    } else if pct >= 10. {
+        format!("{pct:.0}%")
+    } else if pct >= 0.01 {
+        format!("{pct:.2}%")
+    } else {
+        "<0.01%".into()
+    }
+}
+
+impl Action {
+    fn label(self) -> &'static str {
+        match self {
+            Open => "開啟",
+            Prev => CARET_LEFT,
+            Next => CARET_RIGHT,
+            Fit => "看整張",
+            Smaller => "−",
+            Actual => "0000%",
+            Larger => "+",
+            Edit => "編輯",
+            Info => INFO,
+            Full => ARROWS_OUT_SIMPLE,
+            More => "更多",
+        }
+    }
+    fn description(self) -> (&'static str, Option<crate::shortcuts::InputEvent>) {
+        match self {
+            Open => ("開啟圖片（按住 Shift 從目前資料夾開始）", Some(Browse)),
+            Prev => ("上一張", Some(PreviousImage)),
+            Next => ("下一張", Some(NextImage)),
+            Fit => ("看整張", Some(ResetView)),
+            Smaller => ("縮小", Some(ZoomOut)),
+            Actual => ("原始大小 100%", Some(ZoomActualSize)),
+            Larger => ("放大", Some(ZoomIn)),
+            Edit => ("編輯圖片", Some(EditMode)),
+            Info => ("圖片資訊", Some(InfoMode)),
+            Full => ("切換全螢幕", Some(Fullscreen)),
+            More => ("更多操作與偏好設定", None),
+        }
+    }
+    fn enabled(self, s: &OculanteState) -> bool {
+        match self {
+            Open | Full | More => true,
+            Prev | Next => s.scrubber.can_step(self == Next),
+            Smaller | Larger => {
+                s.current_image.is_some()
+                    && stepped_zoom(s.image_geometry.scale, self == Larger).is_some()
+            }
+            _ => s.current_image.is_some(),
+        }
+    }
+    fn run(self, ui: &mut Ui, s: &mut OculanteState) {
+        match self {
+            Open => open_picture(ui, s),
+            Prev => prev_image(s),
+            Next => next_image(s),
+            Fit => s.reset_image = true,
+            Smaller | Actual | Larger => {
+                let z = if self == Actual {
+                    Some(1.)
+                } else {
+                    stepped_zoom(s.image_geometry.scale, self == Larger)
+                };
+                if let Some(z) = z {
+                    set_zoom(z, None, s);
+                    s.reset_image = false;
                 }
-                if simple_edit::can_quick_crop(state) && ui.styled_button("拉框裁切").clicked() {
-                    simple_edit::quick_crop(&ctx, state);
-                    ui.close();
-                }
+            }
+            Edit => s.persistent_settings.edit_enabled ^= true,
+            Info => s.persistent_settings.info_enabled ^= true,
+            Full => toggle_fullscreen(ui.ctx(), s),
+            More => unreachable!(),
+        }
+    }
+    fn font(self) -> FontId {
+        FontId::proportional(
+            if matches!(self, Prev | Next | Full | Smaller | Larger | Info) {
+                18.
+            } else {
+                15.
+            },
+        )
+    }
+    fn group(self) -> u8 {
+        match self {
+            Open | Prev | Next => 0,
+            Fit | Smaller | Actual | Larger => 1,
+            Edit | Info => 2,
+            Full | More => 3,
+        }
+    }
+}
+
+// 先量一次，再整組收合。極窄時保留「更多」，其餘操作也能從選單進入。
+fn layout_row(rect: Rect, measure: impl Fn(Action, &str) -> f32) -> Vec<(Action, Rect)> {
+    let widths = ROW.map(|a| {
+        let mut w = measure(a, a.label());
+        if a == Actual {
+            w = w.max(measure(a, "<0.01%"));
+        }
+        (w.ceil() + 12.).max(32.)
+    });
+    let mut items: Vec<_> = ROW.into_iter().zip(widths).collect();
+    let mut row = Vec::with_capacity(ROW.len());
+    for removed in [
+        &[][..],
+        &[Info],
+        &[Smaller, Larger],
+        &[Fit],
+        &[Edit],
+        &[Actual],
+        &[Full],
+        &[Prev, Next],
+        &[Open],
+    ] {
+        items.retain(|(a, _)| !removed.contains(a));
+        row.clear();
+        let mut x = rect.left();
+        let mut last = None;
+        for &(a, w) in &items {
+            if let Some(group) = last {
+                x += if group == a.group() { 4. } else { 16. };
+            }
+            last = Some(a.group());
+            row.push((
+                a,
+                Rect::from_min_size(pos2(x, rect.center().y - 16.), vec2(w, 32.)),
+            ));
+            x += w;
+        }
+        if x <= rect.right() || items.len() == 1 {
+            let dx = (rect.right() - x) * 0.5;
+            for (_, r) in &mut row {
+                *r = r.translate(vec2(dx, 0.)).intersect(rect);
+            }
+            return row;
+        }
+    }
+    unreachable!()
+}
+
+// 固定列先配置按鈕，等編輯結果與畫布尺寸就緒才填倍率。
+pub(crate) struct ZoomLabel(Painter, Pos2, Color32);
+
+impl ZoomLabel {
+    pub(crate) fn paint(self, scale: f32) {
+        self.0.text(self.1, Align2::CENTER_CENTER, percent(scale), Actual.font(), self.2);
+    }
+}
+
+pub(super) fn controls(ui: &mut Ui, rect: Rect, s: &mut OculanteState, dark: bool) -> Option<ZoomLabel> {
+    let row = layout_row(rect, |a, t| {
+        ui.painter()
+            .layout_no_wrap(t.into(), a.font(), WHITE)
+            .size()
+            .x
+    });
+    let mut zoom = None;
+    for &(a, r) in &row {
+        let enabled = a.enabled(s);
+        let response = ui.interact(
+            r,
+            ui.id().with(a),
+            if enabled {
+                Sense::click()
+            } else {
+                Sense::hover()
+            },
+        );
+        let selected = (a == Edit && s.persistent_settings.edit_enabled)
+            || (a == Info && s.persistent_settings.info_enabled);
+        let mut color = TEXT.in_theme(dark);
+        if selected {
+            let (bg, fg) = selected_colors(accent_color(ui.ctx()), dark);
+            ui.painter().rect_filled(r, 3., bg);
+            color = fg;
+        } else if enabled
+            && (response.hovered() || response.has_focus() || response.is_pointer_button_down_on())
+        {
+            ui.painter().rect_filled(
+                r,
+                3.,
+                bar_highlight(dark, response.is_pointer_button_down_on()),
+            );
+        }
+        if !enabled {
+            color = opacity(color, Opacity::Half);
+        }
+        let painter = ui.painter().with_clip_rect(r.intersect(ui.clip_rect()));
+        if a == Actual {
+            zoom = Some(ZoomLabel(painter, r.center(), color));
+        } else {
+            painter.text(r.center(), Align2::CENTER_CENTER, a.label(), a.font(), color);
+        }
+        let (mut desc, key) = a.description();
+        if a == Edit && selected {
+            desc = "收合編輯面板";
+        }
+        if a == Full && ui.ctx().input(|i| i.viewport().fullscreen == Some(true)) {
+            desc = "離開全螢幕（Esc）";
+        }
+        response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, desc));
+        let response = if let Some(key) = key {
+            tooltip(
+                response,
+                desc,
+                &lookup(&s.persistent_settings.shortcuts, &key),
+                ui,
+            )
+        } else {
+            response.on_hover_text(desc)
+        };
+        if a == More {
+            if ui.is_enabled() {
+                more_menu(&response, s, &row);
+            }
+        } else if ui.is_enabled() && enabled && response.clicked() {
+            a.run(ui, s);
+        }
+    }
+    zoom
+}
+
+fn menu_actions(ui: &mut Ui, state: &mut OculanteState, actions: &[Action], row: &[(Action, Rect)]) {
+    for &a in actions {
+        if row.iter().any(|(visible, _)| *visible == a)
+            || (state.current_image.is_none() && !a.enabled(state))
+            || (a == Info && state.persistent_settings.zen_mode)
+        {
+            continue;
+        }
+        let (mut title, key) = a.description();
+        if a == Edit && state.persistent_settings.edit_enabled {
+            title = "收合編輯面板";
+        }
+        if a == Open {
+            title = "瀏覽檔案";
+        }
+        let label = match a {
+            Fit => format!("{MOVE} {title}"),
+            Actual => format!("{FRAME} {title}"),
+            _ => title.to_owned(),
+        };
+        let mut b = Button::new(label);
+        if let Some(k) = key {
+            b = b.shortcut_text(lookup(&state.persistent_settings.shortcuts, &k));
+        }
+        if ui.add_enabled(a.enabled(state), b).clicked() {
+            a.run(ui, state);
+            ui.close();
+        }
+    }
+}
+
+pub(super) fn more_menu(response: &Response, state: &mut OculanteState, row: &[(Action, Rect)]) {
+    let ctx = response.ctx.clone();
+    let width = (ctx.content_rect().width() - 24.).clamp(72., 226.);
+    Popup::menu(response).width(width).show(|ui| {
+        let screen = ctx.content_rect();
+        let room = (response.rect.top() - screen.top()).max(screen.bottom() - response.rect.bottom());
+        let height = (room - ui.spacing().menu_margin.sum().y - 4.).max(32.);
+        // 最多 17 個常駐項目加上收起的按鈕，另留分隔線和子選單的高度。
+        let rows = if state.current_image.is_some() {
+            17 + ROW.len().saturating_sub(row.len().max(1))
+        } else {
+            15
+        };
+        // 彈出選單預設最高 400，不放寬的話視窗再高也要捲動。
+        ui.set_max_height(height);
+        ui.spacing_mut().item_spacing.y = 1.;
+        ui.spacing_mut().interact_size.y = ((height - 64.) / rows as f32 - 1.).clamp(20., 28.);
+        ScrollArea::vertical()
+            .min_scrolled_height(0.)
+            .max_height(height)
+            .show(ui, |ui| {
+                ui.set_min_width(width - 16.);
+                recent_button(ui, state);
+                // 最近開啟的圖示按鈕會加高內距，別讓它影響其餘項目。
+                ui.spacing_mut().button_padding.y = 1.;
                 if state.current_path.is_some() {
                     sort_menu(ui, state);
                 }
+                menu_actions(ui, state, &FILES, row);
                 ui.separator();
-            }
-            if ui.styled_button(format!("{MOVE} 看整張（固定置中）")).clicked() {
-                state.reset_image = true;
-                ui.close();
-            }
-
-            if ui.styled_button(format!("{FRAME} 原始大小 100%")).clicked() {
-                set_zoom(
-                    1.0,
-                    Some(nalgebra::Vector2::new(
-                        state.window_size.x / 2.,
-                        state.window_size.y / 2.,
-                    )),
-                    state,
+                menu_actions(ui, state, &VIEW, row);
+                menu_actions(ui, state, &WINDOW, row);
+                if ui
+                    .checkbox(
+                        &mut state.always_on_top,
+                        format!("{ARROW_LINE_UP} 視窗置頂"),
+                    )
+                    .changed()
+                {
+                    ctx.send_viewport_cmd(ViewportCommand::WindowLevel(if state.always_on_top {
+                        WindowLevel::AlwaysOnTop
+                    } else {
+                        WindowLevel::Normal
+                    }));
+                }
+                ui.checkbox(&mut state.persistent_settings.show_scrub_bar, "圖片位置列");
+                ui.checkbox(
+                    &mut state.persistent_settings.pin_controls,
+                    "固定顯示控制列",
                 );
-                ui.close();
-            }
-
-            let shift_held = ui.input(|i| i.modifiers.shift);
-
-            if shift_held {
-                if let Some(path) = &state.current_path
-                    && ui
-                        .styled_button(format!("{FILE} 複製檔案路徑"))
-                        .on_hover_text("把檔案路徑複製到剪貼簿")
+                if ui
+                    .button(if state.persistent_settings.zen_mode {
+                        "離開禪模式"
+                    } else {
+                        "禪模式"
+                    })
+                    .clicked()
+                {
+                    toggle_zen_mode(state, &ctx);
+                    ui.close();
+                }
+                if state.current_image.is_some() && !state.persistent_settings.zen_mode {
+                    ui.separator();
+                    menu_actions(ui, state, &EDIT, row);
+                    if ui
+                        .add_enabled(simple_edit::can_quick_crop(state), Button::new("拉框裁切"))
                         .clicked()
+                    {
+                        simple_edit::quick_crop(&ctx, state);
+                        ctx.request_repaint();
+                        ui.close();
+                    }
+                    for (title, clockwise) in [("向左轉", false), ("向右轉", true)] {
+                        if ui
+                            .button(title)
+                            .on_hover_text("預覽轉向，存檔後才會修改檔案")
+                            .clicked()
+                        {
+                            rotate_from_bar(state, clockwise);
+                            ctx.request_repaint();
+                            ui.close();
+                        }
+                    }
+                }
+                ui.separator();
+                if let Some(img) = effective_image(state)
+                    && ui.button(format!("{COPY} 複製圖片")).clicked()
+                {
+                    clipboard_copy(img);
+                    state.send_message_info("已複製圖片");
+                    ui.close();
+                }
+                if let Some(path) = &state.current_path
+                    && ui.button(format!("{FILE} 複製檔案路徑")).clicked()
                 {
                     clipboard_copy_path(path);
                     state.send_message_info("已複製路徑");
                     ui.close();
                 }
-            // The keys for copy and paste are handled with the other shortcuts, also
-            // while the menu is open. Handled here as well, they did everything twice.
-            } else if let Some(img) = effective_image(state)
-                && ui
-                    .styled_button(format!("{COPY} 複製圖片"))
-                    .on_hover_text("把圖片複製到剪貼簿（按住 Shift 改成複製路徑）")
+                if ui
+                    .button(format!("{CLIPBOARD} 貼上圖片"))
+                    .on_hover_text("從剪貼簿貼上圖片")
                     .clicked()
-            {
-                clipboard_copy(img);
-                ui.close();
-            }
-
-            if ui
-                .styled_button(format!("{CLIPBOARD} 貼上圖片"))
-                .on_hover_text("從剪貼簿貼上圖片")
-                .clicked()
-            {
-                match clipboard_to_image() {
-                    Ok(img) => {
-                        state.current_path = None;
-                        // Stop in the event that an animation is running
-                        state.player.stop();
-                        _ = state
-                            .player
-                            .image_sender
-                            .send(crate::utils::Frame::new_still(img));
-                        ctx.request_repaint();
-                        // Since pasted data has no path, make sure it's not set
-                        state.send_message_info("已貼上圖片");
+                {
+                    match clipboard_to_image() {
+                        Ok(img) => {
+                            state.current_path = None;
+                            // Stop in the event that an animation is running
+                            state.player.stop();
+                            _ = state
+                                .player
+                                .image_sender
+                                .send(crate::utils::Frame::new_still(img));
+                            ctx.request_repaint();
+                            // Since pasted data has no path, make sure it's not set
+                            state.send_message_info("已貼上圖片");
+                        }
+                        Err(e) => state.send_message_err(&e.to_string()),
                     }
-                    Err(e) => state.send_message_err(&e.to_string()),
-                }
-                ui.close();
-            }
-
-            if state.current_path.is_some()
-                && ui
-                    .styled_button(format!("{PLACEHOLDER} 從清單移除這張"))
-                    .on_hover_text("跳到下一張，這張先不看。不會刪除檔案。")
-                    .clicked()
-            {
-                clear_image(state);
-                ui.close();
-            }
-
-            if state.current_image.is_some() {
-                ui.separator();
-                if ui.styled_button("關閉圖片").on_hover_text("保留原檔，回到開啟畫面").clicked() {
-                    close_image(state);
                     ui.close();
                 }
-                if state.current_path.is_some() {
-                    let action = if DELETE_TO_TRASH { "移到資源回收筒…" } else { "刪除檔案…" };
-                    if ui.styled_button(format!("{TRASH} {action}")).clicked() {
-                        request_delete_current_file(ui.ctx(), state);
+
+                ui.separator();
+                if state.current_path.is_some()
+                    && ui
+                        .button(format!("{PLACEHOLDER} 從清單移除這張"))
+                        .on_hover_text("跳到下一張，這張先不看。不會刪除檔案。")
+                        .clicked()
+                {
+                    clear_image(state);
+                    ui.close();
+                }
+
+                if state.current_image.is_some() {
+                    if ui
+                        .button("關閉圖片")
+                        .on_hover_text("保留原檔，回到開啟畫面")
+                        .clicked()
+                    {
+                        close_image(state);
                         ui.close();
                     }
-                }
-                ui.separator();
-            }
-            if ui.styled_button(format!("{GEAR} 偏好設定")).clicked() {
-                state.settings_enabled = !state.settings_enabled;
-                ui.close();
-            }
-
-            if ui.styled_button(format!("{EXIT} 結束程式")).clicked() {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
-
-            ui.styled_menu_button(format!("{CLOCK} 最近開啟"), |ui| {
-                ui.set_max_width(300.0);
-                if state.volatile_settings.recent_images.is_empty() {
-                    ui.label("還沒有開過圖片");
-                } else {
-                    for r in &state.volatile_settings.recent_images.clone() {
-                        let ext = r
-                            .extension()
-                            .map(|e| e.to_string_lossy().to_uppercase())
-                            .unwrap_or_default();
-                        let filename = r
-                            .file_stem()
-                            .map(|f| f.to_string_lossy().to_string())
-                            .unwrap_or_default();
-
-                        let res = ui.horizontal(|ui| {
-                            let (background, text) = selection_colors(ui);
-                            let (_, icon_rect) = ui.allocate_space(Vec2::splat(24.));
-                            ui.painter().rect(
-                                icon_rect,
-                                4.0,
-                                background,
-                                Stroke::NONE,
-                                StrokeKind::Inside,
-                            );
-                            ui.painter().text(
-                                icon_rect.center(),
-                                Align2::CENTER_CENTER,
-                                &ext,
-                                FontId::proportional(9.),
-                                text,
-                            );
-                            ui.add(
-                                egui::Button::new(RichText::new(&filename))
-                                    .min_size(vec2(300.0, 0.0))
-                                    .truncate(),
-                            )
-                            .clicked()
-                        });
-
-                        if res.inner {
-                            state.load(r);
+                    if state.current_path.is_some() {
+                        let action = if DELETE_TO_TRASH {
+                            "移到資源回收筒…"
+                        } else {
+                            "刪除檔案…"
+                        };
+                        if ui.button(format!("{TRASH} {action}")).clicked() {
+                            request_delete_current_file(ui.ctx(), state);
                             ui.close();
                         }
                     }
                     ui.separator();
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new("清除紀錄"))
-                                .min_size(vec2(300.0, 0.0))
+                }
+                if ui.button(format!("{GEAR} 偏好設定")).clicked() {
+                    state.settings_enabled = !state.settings_enabled;
+                    ui.close();
+                }
+
+                if ui.button(format!("{EXIT} 結束程式")).clicked() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
+    });
+}
+
+pub(super) fn recent_button(ui: &mut Ui, state: &mut OculanteState) {
+    ui.styled_menu_button(format!("{CLOCK} 最近開啟"), |ui| {
+        ScrollArea::vertical().max_height(300.).show(ui, |ui| {
+            ui.set_max_width(250.0);
+            if state.volatile_settings.recent_images.is_empty() {
+                ui.label("還沒有開過圖片");
+            } else {
+                for r in &state.volatile_settings.recent_images.clone() {
+                    let ext = r
+                        .extension()
+                        .map(|e| e.to_string_lossy().to_uppercase())
+                        .unwrap_or_default();
+                    let filename = r
+                        .file_stem()
+                        .map(|f| f.to_string_lossy().to_string())
+                        .unwrap_or_default();
+
+                    let res = ui.horizontal(|ui| {
+                        let (background, text) = selection_colors(ui);
+                        let (_, icon_rect) = ui.allocate_space(Vec2::splat(24.));
+                        ui.painter().rect(
+                            icon_rect,
+                            4.0,
+                            background,
+                            Stroke::NONE,
+                            StrokeKind::Inside,
+                        );
+                        ui.painter().text(
+                            icon_rect.center(),
+                            Align2::CENTER_CENTER,
+                            &ext,
+                            FontId::proportional(9.),
+                            text,
+                        );
+                        ui.add(
+                            egui::Button::new(RichText::new(&filename))
+                                .min_size(vec2(210.0, 0.0))
                                 .truncate(),
                         )
                         .clicked()
-                    {
-                        state.volatile_settings.recent_images.clear();
+                    });
+
+                    if res.inner {
+                        state.load(r);
                         ui.close();
                     }
                 }
-            });
+                ui.separator();
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("清除紀錄"))
+                            .min_size(vec2(210.0, 0.0))
+                            .truncate(),
+                    )
+                    .clicked()
+                {
+                    state.volatile_settings.recent_images.clear();
+                    ui.close();
+                }
+            }
         });
     });
+}
+
+#[test]
+fn measured_controls_never_overlap_or_lose_actions() {
+    let ctx = Context::default();
+    let mut output = ctx.run_ui(RawInput::default(), |ui| {
+        for width in [320.0_f32, 480., 720., 1024., 1920.] {
+            for scale in [1., 1.25, 1.5, 2.] {
+                let rect = Rect::from_min_size(
+                    Pos2::ZERO,
+                    vec2((width / scale - 24.0_f32).min(860.) - 20., 32.),
+                );
+                let row = layout_row(rect, |a, t| {
+                    ui.painter()
+                        .layout_no_wrap(t.into(), a.font(), WHITE)
+                        .size()
+                        .x
+                });
+                assert!(
+                    row.iter()
+                        .all(|(_, r)| r.is_positive() && rect.contains_rect(*r))
+                );
+                assert!(
+                    row.windows(2)
+                        .all(|pair| pair[0].1.right() <= pair[1].1.left())
+                );
+                let visible = |a| row.iter().any(|(b, _)| *b == a);
+                assert!(visible(More));
+                if width / scale >= 320. {
+                    assert!([Open, Prev, Next, Full].into_iter().all(visible));
+                }
+                for action in ROW {
+                    assert!(
+                        visible(action)
+                            || [&FILES[..], &VIEW, &EDIT, &WINDOW]
+                                .iter()
+                                .any(|group| group.contains(&action)),
+                        "{action:?} missing at {width} / {scale}"
+                    );
+                }
+                assert_eq!(visible(Smaller), visible(Larger));
+                if visible(Info) {
+                    assert_eq!(row.len(), ROW.len());
+                }
+            }
+        }
+    });
+    output.textures_delta.clear();
 }

@@ -193,6 +193,14 @@ impl OculanteState {
             .filter(|s| s.count > 1 && self.current_path.as_deref() == Some(&s.path))
     }
 
+    pub(crate) fn folder_position(&self) -> Option<(usize, usize)> {
+        let path = self.shown_path.as_ref()?;
+        let list = &self.scrubber;
+        (self.is_loaded && !self.network_mode && self.current_path.as_ref() == Some(path)
+            && list.len() > 1 && list.is_at(path))
+            .then(|| (list.index + 1, list.len()))
+    }
+
     /// Which image of the file is shown, 0 for a file that holds one
     pub fn current_item(&self) -> usize {
         self.sequence().map_or(0, |s| s.current)

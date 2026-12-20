@@ -68,6 +68,17 @@ impl Scrubber {
         self.entries.get(self.index).cloned().unwrap_or_default()
     }
 
+    /// 前後還有沒有別張，沒開循環時頭尾各少一邊
+    pub fn can_step(&self, forward: bool) -> bool {
+        self.len() > 1
+            && (self.wrap || if forward { self.index + 1 < self.len() } else { self.index > 0 })
+    }
+
+    /// 清單現在停的就是這個檔案，檔名沒帶資料夾也認得
+    pub fn is_at(&self, path: &Path) -> bool {
+        self.entries.get(self.index).is_some_and(|e| e == path || *e == in_folder(path))
+    }
+
     pub fn remove_current(&mut self) -> PathBuf {
         debug!("Removing index {}", self.index);
         if self.entries.get(self.index).is_some() {
@@ -188,6 +199,24 @@ mod tests {
             .iter()
             .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
             .collect()
+    }
+
+    #[test]
+    fn steps_and_position_follow_the_list() {
+        let mut list = Scrubber { entries: vec!["./a.png".into(), "./b.png".into()], ..Default::default() };
+        list.wrap = false;
+        assert!(list.can_step(true) && !list.can_step(false));
+        assert!(list.is_at(Path::new("a.png")) && !list.is_at(Path::new("b.png")));
+        // 直接給檔名的清單，項目沒有 ./
+        list.entries[0] = "a.png".into();
+        assert!(list.is_at(Path::new("a.png")));
+        list.index = 1;
+        assert!(!list.can_step(true) && list.can_step(false));
+        list.wrap = true;
+        assert!(list.can_step(true) && list.can_step(false));
+        list.entries.truncate(1);
+        list.index = 0;
+        assert!(!list.can_step(true) && !list.can_step(false));
     }
 
     /// Images of a folder in natural order, whatever the case of their

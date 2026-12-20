@@ -4,9 +4,16 @@
 use super::*;
 use crate::adjust::{Look, sharpen_amount, sharpen_kernel};
 
-/// 一個有名字的滑桿，改了回傳 true
-fn slider(ui: &mut Ui, value: &mut i32, range: std::ops::RangeInclusive<i32>, name: &str) -> bool {
-    ui.add(Slider::new(value, range).text(name)).changed()
+/// 標籤和數值各自對齊，滑桿使用中間剩下的寬度。
+fn slider(ui: &mut Ui, value: &mut i32, range: std::ops::RangeInclusive<i32>, name: &str) -> Response {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.;
+        ui.add_sized([52., 32.], Label::new(name));
+        ui.spacing_mut().slider_width = (ui.available_width() - 58.).max(36.);
+        let rail = ui.add(Slider::new(value, range.clone()).show_value(false));
+        let number = ui.add_sized([46., 32.], DragValue::new(value).range(range));
+        rail.union(number)
+    }).inner
 }
 
 pub(super) fn adjust_section(
@@ -28,7 +35,7 @@ pub(super) fn adjust_section(
     ) as f32
         / BRIGHTNESS_SCALE)
         .round() as i32;
-    if slider(ui, &mut b, -100..=100, "亮度") {
+    if slider(ui, &mut b, -100..=100, "亮度").changed() {
         set_pixel_value(
             stack,
             |op| matches!(op, ImageOperation::Brightness(_)),
@@ -49,7 +56,7 @@ pub(super) fn adjust_section(
     ) as f32
         / CONTRAST_SCALE)
         .round() as i32;
-    if slider(ui, &mut c, -100..=100, "對比") {
+    if slider(ui, &mut c, -100..=100, "對比").changed() {
         set_pixel_value(
             stack,
             |op| matches!(op, ImageOperation::Contrast(_)),
@@ -68,7 +75,7 @@ pub(super) fn adjust_section(
         },
         0,
     );
-    if slider(ui, &mut s, -100..=100, "飽和度") {
+    if slider(ui, &mut s, -100..=100, "飽和度").changed() {
         set_pixel_value(
             stack,
             |op| matches!(op, ImageOperation::HSV((0, _, 100))),
@@ -87,8 +94,7 @@ pub(super) fn adjust_section(
         },
         0,
     );
-    if ui
-        .add(Slider::new(&mut t, -100..=100).text("色溫"))
+    if slider(ui, &mut t, -100..=100, "色溫")
         .on_hover_text("往左偏冷（藍），往右偏暖（黃）")
         .changed()
     {
@@ -112,8 +118,7 @@ pub(super) fn adjust_section(
         },
         0,
     );
-    if ui
-        .add(Slider::new(&mut sharp, 0..=100).text("銳利度"))
+    if slider(ui, &mut sharp, 0..=100, "銳利度")
         .on_hover_text("邊緣更清楚；拉太多會有白邊和雜點")
         .changed()
     {
@@ -135,8 +140,7 @@ pub(super) fn adjust_section(
         },
         0,
     );
-    if ui
-        .add(Slider::new(&mut v, -100..=100).text("暗角"))
+    if slider(ui, &mut v, -100..=100, "暗角")
         .on_hover_text("往右四周變暗，往左四周變亮")
         .changed()
     {

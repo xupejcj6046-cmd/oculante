@@ -5,11 +5,17 @@ use egui::*;
 /// A lightweight inspector. The preview already has these numbers, so no
 /// full image clone, per-pixel sampling or histogram job is needed.
 pub fn info_ui(ui: &mut Ui, state: &mut OculanteState) {
+    // 空間不足時先收起資訊，保留編輯面板與畫布。
+    let max_width = (ui.available_width() - 80.).min(400.);
+    if max_width < 170. {
+        return;
+    }
     egui::Panel::left("info")
         .default_size(236.)
         .min_size(170.)
-        .max_size(400.)
+        .max_size(max_width)
         .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 6.;
             ui.horizontal(|ui| {
                 ui.heading("圖片資訊");
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -35,8 +41,8 @@ pub fn info_ui(ui: &mut Ui, state: &mut OculanteState) {
             {
                 ui.label(format!("原圖 {} × {} 像素", img.width(), img.height()));
             }
-            if state.scrubber.len() > 1 && state.shown_path == state.current_path {
-                ui.label(format!("第 {} 張，共 {} 張", state.scrubber.index + 1, state.scrubber.len()));
+            if let Some((index, total)) = state.folder_position() {
+                ui.label(format!("第 {index} 張，共 {total} 張"));
             }
             if let Some(seq) = state.sequence() {
                 ui.separator();

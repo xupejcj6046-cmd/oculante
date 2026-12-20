@@ -5,13 +5,12 @@ use image::DynamicImage;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use egui::{Align, FontData, FontDefinitions, FontFamily, Id};
+use egui::{FontData, FontDefinitions, FontFamily, Id};
 use image::math::Rect;
 use log::{debug, info};
 use nalgebra::Vector2;
 
 use crate::appstate::*;
-use crate::filebrowser::BrowserDir;
 use crate::glow_renderer::{self, GlowRenderer, GlowTile, TexFilter, TexFormat};
 use crate::settings::ColorTheme;
 use crate::shortcuts::{self, key_pressed};
@@ -19,8 +18,6 @@ use crate::ui::*;
 use crate::utils::*;
 use crate::{BOLD_FONT, FONT};
 
-#[cfg(feature = "file_open")]
-use crate::filebrowser::browse_for_image_path;
 #[cfg(feature = "turbo")]
 use crate::image_editing::lossless_tx;
 
@@ -47,6 +44,8 @@ pub struct OculanteApp {
     animation: Option<Animation>,
     /// 哪一次載入失敗了，換下一張就不算
     failed_load: Option<usize>,
+    failure_reason: String,
+    overlay: overlay::Overlay,
     /// Checker texture for transparency grid
     checker_texture: Option<egui::TextureHandle>,
     /// Set when a new image arrives; cleared after upload resets the view
@@ -189,6 +188,8 @@ impl OculanteApp {
             image_transparent: false,
             animation: None,
             failed_load: None,
+            failure_reason: String::new(),
+            overlay: Default::default(),
             checker_texture: None,
             reset_after_upload: false,
             compare_geometry: None,
@@ -374,8 +375,13 @@ impl OculanteApp {
         }
         self.image_format = format;
 
-        // Now that the texture is ready, update geometry and reset view
-        self.state.image_geometry.dimensions = (w, h);
+        self.update_loaded_geometry((w, h));
+        self.texture_dirty = false;
+        self.texture_area = None;
+    }
+
+    fn update_loaded_geometry(&mut self, dimensions: (u32, u32)) {
+        self.state.image_geometry.dimensions = dimensions;
         if self.last_frame_was_compared_image {
             // A compared image goes to the position stored for it, unless the view
             // is to be kept across the compared images. It is never fitted anew.
@@ -389,9 +395,6 @@ impl OculanteApp {
             self.state.reset_image = true;
         }
         self.reset_after_upload = false;
-
-        self.texture_dirty = false;
-        self.texture_area = None;
     }
 
     /// Upload only a part of the edit result, painting changes a little of it at a time
@@ -651,7 +654,10 @@ impl OculanteApp {
             _ => {}
         }
 
-        self.state.is_loaded = true;
+        // 上一張圖的局部重繪不能宣告下一次載入已完成。
+        if !matches!(&frame, Frame::UpdateTexture | Frame::UpdateTextureArea(_)) {
+            self.state.is_loaded = true;
+        }
         self.last_frame_was_compared_image = matches!(frame, Frame::CompareResult(_, _));
         if let Frame::CompareResult(_, geometry) = &frame {
             self.compare_geometry = Some(*geometry);
@@ -741,7 +747,8 @@ impl OculanteApp {
 
                 // Insert into cache for fast back/forth navigation
                 if self.state.persistent_settings.max_cache != 0
-                    && let Some(p) = self.state.current_path.clone()
+                    // 貼上、網路來的圖不屬於任何檔案，存進去的話切回來會換成別張
+                    && let Some(p) = source.clone()
                 {
                     let item = self.state.current_item();
                     self.state.player.cache.insert(&p, item, img.clone());
@@ -802,7 +809,12 @@ impl OculanteApp {
         if load != self.state.player.current_load() {
             return;
         }
-        self.state.toasts.error(text);
+        let reason = text.split_once('\n').map_or(text.as_str(), |(_, reason)| reason);
+        self.failure_reason = if missing {
+            format!("檔案已經被移走或刪除\n{reason}")
+        } else {
+            reason.to_owned()
+        };
         self.state.current_image = None;
         self.state.is_loaded = true;
         self.animation = None;
@@ -819,6 +831,9 @@ impl OculanteApp {
                         set_title(ctx, &mut self.state);
                     }
                 }
+                Message::Info(m) if self.state.current_image.is_some()
+                    && !self.state.persistent_settings.zen_mode
+                    && !self.state.persistent_settings.edit_enabled => self.overlay.notify(ctx, m),
                 Message::Info(m) => {
                     self.state
                         .toasts
@@ -850,13 +865,17 @@ fn canvas_wheel_allowed(ctx: &egui::Context, state: &OculanteState) -> bool {
     }
     let pos = ctx.input(|i| i.pointer.hover_pos());
     pos.is_none_or(|p| {
-        crate::image_editing::canvas_rect(ctx).contains(p)
+        !overlay::intercepts(ctx, state, p)
+            && crate::image_editing::canvas_rect(ctx).contains(p)
             && ctx.layer_id_at(p).is_none_or(|layer| layer.order == egui::Order::Background)
     })
 }
 
 fn reset_to_canvas(ctx: &egui::Context, state: &mut OculanteState, canvas_rect: egui::Rect) {
-    // Reset image to fit window
+    // 最小化或面板暫時佔滿視窗時，保留倍率、位置和待處理的重設。
+    if !canvas_rect.is_finite() || !canvas_rect.is_positive() {
+        return;
+    }
     if state.reset_image
         && let Some(current_image) = &state.current_image
     {
@@ -1127,25 +1146,13 @@ impl eframe::App for OculanteApp {
             .is_some_and(|animation| animation.frames.len() > 1);
         let state = &mut self.state;
 
-        state.toasts.show(ctx);
-
         // Interactions affect a floating window first rather than what's under it, escape for example
-        state.window_was_open = crate::ui::window_open(ctx, state);
-
+        let popup_was_open = egui::Popup::is_any_open(ctx);
         if let Some(id) = state.filebrowser_id.take() {
             crate::ui::open_popup(ctx, Id::new(&id));
         }
-
-        // Double-click fullscreen
-        if !state.pointer_over_ui
-            && !state.mouse_grab
-            && ctx.input(|r| {
-                r.pointer
-                    .button_double_clicked(egui::PointerButton::Primary)
-            })
-        {
-            toggle_fullscreen(ctx, state);
-        }
+        let dialog_was_open = dialog_open(ctx);
+        state.window_was_open = state.settings_enabled || dialog_was_open;
 
         if state.new_image_loaded {
             ctx.memory_mut(|m| m.data.remove::<f64>(Id::new("resize_aspect_ratio")));
@@ -1207,33 +1214,9 @@ impl eframe::App for OculanteApp {
             }
         }
 
-        // Top menu bar
-        if !state.persistent_settings.zen_mode {
-            egui::Panel::top("menu")
-                .exact_size(36.0)
-                .show_separator_line(false)
-                .show(ui, |ui| {
-                    main_menu(ui, state);
-                });
-        }
-        // the menu switches the channels, before the image is drawn
+        let fixed_zoom = overlay::fixed_bar(ui, state);
         self.upload_for_channels(frame);
         let state = &mut self.state;
-        if state.persistent_settings.zen_mode && state.persistent_settings.borderless {
-            egui::Panel::top("menu_zen")
-                .min_size(40.)
-                .default_size(40.)
-                .show_separator_line(false)
-                .frame(egui::containers::Frame::NONE)
-                .show(ui, |ui| {
-                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        drag_area(ui, state);
-                        ui.add_space(15.);
-                        draw_hamburger_menu(ui, state);
-                    });
-                });
-        }
-
         show_delete_confirmation_modal(ctx, state);
 
         // Scrub bar
@@ -1252,7 +1235,15 @@ impl eframe::App for OculanteApp {
             && !state.persistent_settings.zen_mode
             && state.current_image.is_some()
         {
-            edit_ui(ui, state);
+            // 標註和梯形校正在面板內讀取按下事件，使用本幀的位置。
+            let pointer = ctx.input(|i| i.pointer.interact_pos());
+            state.pointer_over_ui = popup_was_open || egui::Popup::is_any_open(ctx)
+                || window_open(ctx, state) || pointer.is_none_or(|p| {
+                    !ui.available_rect_before_wrap().contains(p)
+                        || !crate::image_editing::canvas_rect(ctx).contains(p)
+                        || ctx.layer_id_at(p).is_some_and(|l| l.order != egui::Order::Background)
+                });
+            edit_ui(ui, state, popup_was_open);
         } else if state.edit_state.simple.busy() {
             // 面板關了，拉到一半的裁切框、梯形校正取消，下次打開重算
             crate::ui::simple_edit::cancel_modes(state);
@@ -1272,18 +1263,23 @@ impl eframe::App for OculanteApp {
         // A fitted photo should stay fully visible when the side panels open or close.
         // A viewer who chose a particular zoom keeps that magnification.
         let previous = crate::image_editing::canvas_rect(ctx);
-        let panels = (state.persistent_settings.edit_enabled, state.persistent_settings.info_enabled);
+        let panels = (
+            canvas_rect.right() < screen_rect.right(),
+            canvas_rect.left() > screen_rect.left(),
+            canvas_rect.top() > screen_rect.top(),
+            canvas_rect.bottom() < screen_rect.bottom(),
+        );
         let toggled = ctx.data_mut(|d| {
             let id = egui::Id::new("viewer_panels");
-            let before = d.get_temp::<(bool, bool)>(id);
+            let before = d.get_temp::<(bool, bool, bool, bool)>(id);
             d.insert_temp(id, panels);
             before.is_some_and(|last| last != panels)
         });
         let g = &state.image_geometry;
-        if previous.height() == canvas_rect.height() && previous.width() != canvas_rect.width()
-            && previous.is_finite() && canvas_rect.is_positive()
+        if previous.size() != canvas_rect.size()
+            && previous.is_finite()
             && was_fitted(previous, g.dimensions, g.scale, state.persistent_settings.auto_scale)
-            && toggled
+            && (toggled || !canvas_rect.is_positive() || !canvas_rect.is_finite())
         {
             state.reset_image = true;
         }
@@ -1293,26 +1289,39 @@ impl eframe::App for OculanteApp {
         });
         follow_fullscreen_canvas(ctx, state, canvas_rect);
         let pointer_pos = ctx.input(|i| i.pointer.interact_pos());
+        let over_controls = pointer_pos.is_some_and(|p| overlay::intercepts(ctx, state, p));
         let over_floating_layer = pointer_pos
             .and_then(|p| ctx.layer_id_at(p))
             .is_some_and(|layer| layer.order != egui::Order::Background);
         state.pointer_over_ui =
-            over_floating_layer || pointer_pos.is_none_or(|p| !canvas_rect.contains(p));
+            over_controls || over_floating_layer || pointer_pos.is_none_or(|p| !canvas_rect.contains(p));
         state.mouse_grab = ctx.egui_is_using_pointer()
             || state.edit_state.painting
             || state.pointer_over_ui
             || state.edit_state.block_panning
             || state.edit_state.annotate.grab;
+        if !state.mouse_grab && !popup_was_open && !state.window_was_open && !window_open(ctx, state)
+            && !egui::Popup::is_any_open(ctx) && state.current_image.is_some()
+            && !state.edit_state.simple.busy()
+            && (!state.persistent_settings.edit_enabled || state.edit_state.annotate.tool.is_none())
+            && ctx.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary))
+        {
+            toggle_fullscreen(ctx, state);
+        }
         // A field that is typed into has the keys. The annotations take only the keys they use
         // out of the input, see `crate::ui::annotate::canvas_ui`: the other shortcuts still work.
-        state.key_grab = ctx.egui_wants_keyboard_input();
+        // A menu, a question and the file browser have them too. The settings never had: the
+        // image can be changed and zoomed next to them.
+        state.key_grab = ctx.egui_wants_keyboard_input() || popup_was_open || dialog_was_open
+            || egui::Popup::is_any_open(ctx) || dialog_open(ctx);
 
         reset_to_canvas(ctx, state, canvas_rect);
 
-        // Settings (last — blocks keyboard for hotkey assignment)
+        // Settings
         settings_ui(ctx, state);
 
         // Keyboard shortcuts
+        state.key_grab |= ctx.egui_wants_keyboard_input() || egui::Popup::is_any_open(ctx);
         if !state.key_grab {
             use shortcuts::InputEvent::*;
 
@@ -1460,22 +1469,13 @@ impl eframe::App for OculanteApp {
             if key_pressed(ctx, state, DeleteFile) {
                 // Shared with the delete button in the top bar. Both trigger the same confirmation modal.
                 request_delete_current_file(ctx, state);
+                state.key_grab |= dialog_open(ctx);
             }
             if key_pressed(ctx, state, ClearImage) {
                 clear_image(state);
             }
             if key_pressed(ctx, state, Browse) {
-                state.filebrowser_last_dir = if ctx.input(|i| i.modifiers.shift) {
-                    BrowserDir::CurrentImageDir
-                } else {
-                    BrowserDir::LastOpenDir
-                };
-                #[cfg(feature = "file_open")]
-                browse_for_image_path(state);
-                #[cfg(not(feature = "file_open"))]
-                {
-                    state.filebrowser_id = Some(crate::ui::window_id::OPEN.into());
-                }
+                open_picture(ui, state);
             }
             #[cfg(feature = "turbo")]
             if key_pressed(ctx, state, LosslessRotateRight)
@@ -1507,17 +1507,28 @@ impl eframe::App for OculanteApp {
             && !self.state.network_mode
             && self.state.sequence().is_none()
             && self.animation.is_none()
-            && let Some(gl) = frame.gl()
         {
             self.process_texture_channel(ctx);
             if self.texture_dirty {
-                self.upload_image_to_glow(gl);
-                reset_to_canvas(ctx, &mut self.state, canvas_rect);
+                if let Some(gl) = frame.gl() {
+                    self.upload_image_to_glow(gl);
+                } else if let Some(img) = &self.state.current_image {
+                    // 無 GL 的 egui 視窗也用這次收到的圖片排版。
+                    self.update_loaded_geometry((img.width(), img.height()));
+                }
                 ctx.memory_mut(|m| m.data.remove::<f64>(Id::new("resize_aspect_ratio")));
             }
         }
 
-        // The final canvas excludes the top bar, editor and information panels.
+        // 鍵盤換圖、快取上傳與倍率都就緒才畫浮動列。從列上開始的轉向與
+        // 裁切保留 reset_image，下一幀編輯面板算出新尺寸後才套用。
+        reset_to_canvas(ctx, &mut self.state, canvas_rect);
+        if let Some(label) = fixed_zoom {
+            label.paint(self.state.image_geometry.scale);
+        }
+        self.overlay.show(ctx, &mut self.state, canvas_rect);
+
+        // Floating controls never participate in canvas layout.
         center_image(&mut self.state, canvas_rect);
         // Layout and the fixed zoom anchor must agree before hit testing, even on the first frame.
         let state = &mut self.state;
@@ -1525,15 +1536,15 @@ impl eframe::App for OculanteApp {
             && !state.settings_enabled && !state.persistent_settings.zen_mode
             && !state.persistent_settings.advanced_edit && state.current_image.is_some()
         {
-            let blocked = state.window_was_open || window_open(ctx, state) || egui::Popup::is_any_open(ctx);
+            let blocked = popup_was_open || state.window_was_open || window_open(ctx, state) || egui::Popup::is_any_open(ctx);
             crate::ui::simple_edit::crop_canvas(
                 ctx, &mut state.edit_state.simple, &state.image_geometry, blocked,
                 &mut state.edit_state.block_panning,
             );
         }
 
-        // 關閉圖片後，畫面上的圖也拿掉，留一句怎麼開圖
-        let failed = self.failed_load == Some(self.state.player.current_load());
+        // 關閉或載入失敗時清掉舊圖。晚到的錯誤不能取代新圖。
+        let failed = self.state.current_path.is_some() && self.failed_load == Some(self.state.player.current_load());
         if self.state.current_image.is_none() && (self.state.current_path.is_none() || failed) {
             if !self.image_tiles.is_empty()
                 && let (Some(gl), Some(renderer)) = (frame.gl(), &self.renderer)
@@ -1541,17 +1552,9 @@ impl eframe::App for OculanteApp {
                 let tiles = std::mem::take(&mut self.image_tiles);
                 renderer.delete_tiles(gl, tiles);
             }
-            let painter = ctx.layer_painter(egui::LayerId::new(
-                egui::Order::Middle,
-                Id::new("no_image_hint"),
-            ));
-            painter.text(
-                ctx.content_rect().center(),
-                egui::Align2::CENTER_CENTER,
-                if failed { "這張圖打不開" } else { "拖入圖片，或按右上方的「開啟」" },
-                egui::FontId::proportional(16.),
-                crate::ui::GRAY,
-            );
+            overlay::empty_view(ctx, &mut self.state, canvas_rect, failed.then_some(self.failure_reason.as_str()));
+        } else if !self.state.persistent_settings.zen_mode && overlay::loading_due(ctx, &self.state) {
+            overlay::loading(ctx, canvas_rect, &self.state);
         }
 
         // ===== IMAGE RENDERING =====
@@ -1933,15 +1936,17 @@ fn quick_browse(ctx: &egui::Context, s: &OculanteState) -> i8 {
     {
         return 0;
     }
+    let over_controls = ctx.input(|i| i.pointer.interact_pos())
+        .is_some_and(|pos| overlay::intercepts(ctx, s, pos));
     ctx.input(|i| {
         if !i.modifiers.is_none() { return 0; }
         let free = |key| i.key_pressed(key) && !s.persistent_settings.shortcuts.values()
             .any(|shortcut| shortcut.modifiers.is_none() && shortcut.keys.contains(&key));
         if free(egui::Key::PageDown) || free(egui::Key::Space)
-            || (!s.pointer_over_ui && i.pointer.button_pressed(egui::PointerButton::Extra2)) {
+            || (!s.pointer_over_ui && !over_controls && i.pointer.button_pressed(egui::PointerButton::Extra2)) {
             1
         } else if free(egui::Key::PageUp)
-            || (!s.pointer_over_ui && i.pointer.button_pressed(egui::PointerButton::Extra1)) {
+            || (!s.pointer_over_ui && !over_controls && i.pointer.button_pressed(egui::PointerButton::Extra1)) {
             -1
         } else { 0 }
     })
@@ -2061,4 +2066,414 @@ fn late_results_do_not_replace_a_pasted_or_closed_image() {
     let frame = Box::new(Frame::new_still(DynamicImage::new_rgba8(5, 5)));
     app.process_frame(&egui::Context::default(), Frame::Loaded { load, path, frame });
     assert!(app.state.current_image.is_none());
+}
+
+#[test]
+fn floating_controls_preserve_full_canvas_fit_and_manual_zoom() {
+    let ctx = egui::Context::default();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024., 600.));
+    let mut state = OculanteState::default();
+    state.persistent_settings = Default::default();
+    state.current_image = Some(Arc::new(DynamicImage::new_rgba8(401, 801)));
+    state.is_loaded = true;
+    state.image_geometry.dimensions = (401, 801);
+    for fit in [true, false] {
+        let mut controls = overlay::Overlay::default();
+        state.reset_image = fit;
+        state.image_geometry.scale = 1.25;
+        let mut before = None;
+        for (time, alpha) in [(0., 1.), (2.29, 0.5), (2.38, 0.)] {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(time + if fit { 0. } else { 10. }),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                let _ = overlay::fixed_bar(ui, &mut state);
+                controls.show(ui.ctx(), &mut state, ui.available_rect_before_wrap());
+                let canvas = ui.available_rect_before_wrap();
+                reset_to_canvas(ui.ctx(), &mut state, canvas);
+                center_image(&mut state, canvas);
+                let g = &state.image_geometry;
+                assert_eq!(canvas, screen);
+                assert_eq!(controls.alpha(), alpha);
+                assert_eq!(g.scale, if fit { 600. / 801. } else { 1.25 });
+                let current = (canvas, g.scale, g.offset);
+                assert_eq!(*before.get_or_insert(current), current);
+            });
+            output.textures_delta.clear();
+        }
+    }
+}
+
+#[test]
+fn wheel_and_side_buttons_do_not_pass_through_newly_visible_controls() {
+    let ctx = egui::Context::default();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(720., 480.));
+    let mut state = OculanteState::default();
+    state.persistent_settings = Default::default();
+    state.current_image = Some(Arc::new(DynamicImage::new_rgba8(2, 2)));
+    state.scrubber.entries = vec!["a.jpg".into(), "b.jpg".into()];
+    let pos = egui::pos2(360., 430.);
+    let input = egui::RawInput {
+        screen_rect: Some(screen),
+        events: vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Extra2,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+        ..Default::default()
+    };
+    let mut output = ctx.run_ui(input, |ui| {
+        let ctx = ui.ctx();
+        ctx.data_mut(|d| d.insert_temp(Id::new(crate::image_editing::CANVAS_RECT), screen));
+        assert!(!canvas_wheel_allowed(ctx, &state));
+        assert_eq!(quick_browse(ctx, &state), 0);
+    });
+    output.textures_delta.clear();
+}
+
+#[cfg(test)]
+mod viewer_tests {
+    use super::*;
+    use egui::{Context, Event, Key, Modifiers, Pos2, RawInput, Shape, pos2, vec2};
+
+    struct Viewer {
+        app: OculanteApp,
+        ctx: Context,
+        screen: egui::Rect,
+        time: f64,
+        labels: Vec<(String, Pos2)>,
+    }
+
+    impl Viewer {
+        fn new(w: u32, h: u32) -> Self {
+            let mut s = OculanteState::default();
+            s.persistent_settings = Default::default();
+            s.volatile_settings = Default::default();
+            s.current_image = Some(Arc::new(DynamicImage::new_rgba8(w, h)));
+            s.scrubber.entries = vec!["first.jpg".into(), "second.jpg".into()];
+            s.scrubber.fixed_paths = true;
+            s.current_path = Some(s.scrubber.entries[0].clone());
+            s.shown_path = s.current_path.clone();
+            s.is_loaded = true;
+            s.reset_image = true;
+            let mut app = OculanteApp::new(s);
+            app.first_frame = false;
+            app.fit_window = false;
+            let mut v = Self {
+                app, ctx: Context::default(), time: 0., labels: Vec::new(),
+                screen: egui::Rect::from_min_size(Pos2::ZERO, vec2(1280., 720.)),
+            };
+            v.frame(vec![]);
+            v.frame(vec![]);
+            v
+        }
+
+        fn frame(&mut self, events: Vec<Event>) {
+            self.time += 0.02;
+            let input = RawInput {
+                time: Some(self.time), screen_rect: Some(self.screen), events, ..Default::default()
+            };
+            let mut frame = eframe::Frame::_new_kittest();
+            let mut output = self.ctx.run_ui(input, |ui| {
+                eframe::App::ui(&mut self.app, ui, &mut frame);
+            });
+            output.textures_delta.clear();
+            self.labels = output.shapes.iter().filter_map(|shape| {
+                if let Shape::Text(t) = &shape.shape {
+                    let center = t.pos + t.galley.size() * 0.5;
+                    shape.clip_rect.contains(center).then(|| (t.galley.text().to_owned(), center))
+                } else {
+                    None
+                }
+            }).collect();
+        }
+
+        fn has(&self, label: &str) -> bool {
+            self.labels.iter().any(|(text, _)| text == label)
+        }
+
+        fn click(&mut self, label: &str) {
+            let pos = self.labels.iter().find(|(text, _)| text == label)
+                .unwrap_or_else(|| panic!("找不到 {label}，畫面有 {:?}", self.labels)).1;
+            self.frame(vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                self.frame(vec![Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+                }]);
+            }
+            self.frame(vec![]);
+        }
+
+        fn key(&mut self, key: Key) {
+            self.frame(vec![Event::Key {
+                key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE,
+            }]);
+        }
+
+        fn canvas(&self) -> egui::Rect {
+            crate::image_editing::canvas_rect(&self.ctx)
+        }
+    }
+
+    #[test]
+    fn floating_menu_fits_the_rotated_image_and_crop_preview() {
+        for action in ["向右轉", "拉框裁切"] {
+            let mut v = Viewer::new(1600, 900);
+            assert_eq!(v.app.state.image_geometry.scale, 0.8);
+            if action == "拉框裁切" {
+                // 已調整大小的預覽，拉框期間會暫停縮圖，必須適應原始尺寸。
+                let edit = &mut v.app.state.edit_state;
+                simple_edit::set_resize_percent(&mut edit.image_op_stack, (1600, 900), 50);
+                edit.result_pixel_op = DynamicImage::new_rgba8(800, 450);
+                v.app.state.reset_image = true;
+                v.frame(vec![]);
+                assert_eq!(v.app.state.image_geometry.scale, 1.);
+            }
+            v.click("更多");
+            assert!(v.labels.iter().any(|(s, p)| s.ends_with("結束程式") && v.screen.contains(*p)), "{:?}", v.labels);
+            assert_eq!(v.labels.iter().filter(|(s, _)| s.contains("看整張")).count(), 1);
+            v.click(action);
+            v.frame(vec![]);
+            let g = &v.app.state.image_geometry;
+            assert!(v.app.state.persistent_settings.edit_enabled);
+            assert!(v.canvas().width() < v.screen.width());
+            if action == "向右轉" {
+                assert_eq!(g.dimensions, (900, 1600));
+                assert_eq!(g.scale, v.canvas().height() / 1600.);
+            } else {
+                assert!(v.app.state.edit_state.simple.cropping);
+                assert_eq!(g.dimensions, (1600, 900));
+                assert_eq!(g.scale, v.canvas().width() / 1600.);
+            }
+        }
+    }
+
+    #[test]
+    fn preferences_allow_shortcuts_until_a_delete_question_opens() {
+        let mut v = Viewer::new(64, 48);
+        v.app.state.settings_enabled = true;
+        v.key(Key::Num2);
+        assert_eq!(v.app.state.image_geometry.scale, 2.);
+        v.key(Key::Delete);
+        assert!(dialog_open(&v.ctx));
+        let original = v.app.state.current_path.clone();
+        v.key(Key::ArrowRight);
+        assert_eq!(v.app.state.current_path, original);
+        assert_eq!(v.app.state.scrubber.index, 0);
+        v.key(Key::Num3);
+        assert_eq!(v.app.state.image_geometry.scale, 2.);
+        // 模擬外部換圖，確認視窗必須取消，不能改問新檔。
+        v.app.state.current_path = Some(v.app.state.scrubber.entries[1].clone());
+        v.app.state.shown_path = v.app.state.current_path.clone();
+        v.frame(vec![]);
+        assert!(!dialog_open(&v.ctx));
+        assert!(v.app.state.current_image.is_some());
+    }
+
+    #[test]
+    fn a_broken_picture_can_still_be_deleted() {
+        let mut v = Viewer::new(64, 48);
+        v.app.state.player.stop();
+        let broken = v.app.state.scrubber.entries[1].clone();
+        v.app.state.current_path = Some(broken.clone());
+        v.app.state.is_loaded = false;
+        // 還沒換好圖，畫面上是上一張，不能問
+        v.key(Key::Delete);
+        assert!(!dialog_open(&v.ctx));
+        let load = v.app.state.player.current_load();
+        v.app.load_failed(load, &broken, false, "壞圖".into());
+        v.frame(vec![Event::Key {
+            key: Key::Delete, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE,
+        }]);
+        v.key(Key::Delete);
+        v.frame(vec![]);
+        assert!(dialog_open(&v.ctx));
+        assert!(v.labels.iter().any(|(t, _)| t.contains("second.jpg")));
+    }
+
+    #[test]
+    fn a_picture_from_the_network_is_not_cached_as_the_open_file() {
+        let mut v = Viewer::new(64, 48);
+        let path = v.app.state.current_path.clone().unwrap();
+        v.app.state.send_frame(Frame::new_still(DynamicImage::new_rgba8(42, 42)));
+        v.frame(vec![]);
+        assert_eq!(v.app.state.current_image.as_ref().unwrap().width(), 42);
+        assert!(v.app.state.player.cache.get(&path, 0).is_none());
+        let load = v.app.state.player.current_load();
+        v.app.state.send_frame(Frame::Loaded {
+            load, path: path.clone(), frame: Box::new(Frame::new_still(DynamicImage::new_rgba8(43, 43))),
+        });
+        v.frame(vec![]);
+        assert_eq!(v.app.state.player.cache.get(&path, 0).unwrap().width(), 43);
+    }
+
+    #[test]
+    fn a_folder_named_like_a_picture_is_never_deleted() {
+        let dir = std::env::temp_dir().join(format!("oculante-folder-{}.jpg", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut v = Viewer::new(64, 48);
+        v.app.state.current_path = Some(dir.clone());
+        v.app.state.current_image = None;
+        v.key(Key::Delete);
+        assert!(!dialog_open(&v.ctx));
+        assert!(dir.is_dir());
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn escape_closes_more_without_deselecting_the_annotation() {
+        use crate::annotate::tests::{arrow_at, item};
+        use crate::image_editing::ImageOperation;
+        let mut v = Viewer::new(100, 100);
+        v.app.state.persistent_settings.edit_enabled = true;
+        v.app.state.edit_state.image_op_stack.push(item(ImageOperation::Annotate(vec![
+            arrow_at([10, 10], [60, 60]),
+        ])));
+        v.ctx.data_mut(|d| d.insert_temp(Id::new("simple_edit_tab"), simple_edit::Tab::Draw));
+        v.frame(vec![]);
+        v.click("選取");
+        v.app.state.edit_state.annotate.selected = vec![0];
+        v.click("更多");
+        assert!(egui::Popup::is_any_open(&v.ctx));
+        v.key(Key::Escape);
+        assert!(!egui::Popup::is_any_open(&v.ctx));
+        assert_eq!(v.app.state.edit_state.annotate.selected, [0]);
+        assert!(v.app.state.edit_state.annotate.tool.is_some());
+        v.frame(vec![Event::Key {
+            key: Key::Escape, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE,
+        }]);
+        v.key(Key::Escape);
+        assert!(v.app.state.edit_state.annotate.selected.is_empty());
+    }
+
+    #[test]
+    fn cached_key_navigation_paints_the_accepted_image_caption_immediately() {
+        let mut v = Viewer::new(100, 100);
+        v.app.state.persistent_settings.pin_controls = true;
+        let path = v.app.state.scrubber.entries[1].clone();
+        let next = Arc::new(DynamicImage::new_rgba8(90, 1440));
+        v.app.state.player.cache.insert(&path, 0, next.clone());
+        assert!(v.has("first.jpg"));
+        v.key(Key::ArrowRight);
+        assert!(v.app.state.player.ready_load);
+        assert!(Arc::ptr_eq(v.app.state.current_image.as_ref().unwrap(), &next));
+        assert!(v.has("second.jpg") && v.has("2 / 2") && v.has("50%"));
+        assert!(!v.has("first.jpg") && !v.has("1 / 2") && !v.has("100%"));
+        assert!(!v.labels.iter().any(|(t, _)| t.contains("載入中")));
+    }
+
+    #[test]
+    fn wheel_zooms_only_on_canvas_and_does_not_reveal_controls() {
+        let mut v = Viewer::new(100, 100);
+        let wheel = Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line, delta: vec2(0., 1.),
+            phase: egui::TouchPhase::Move, modifiers: Modifiers::NONE,
+        };
+        v.frame(vec![Event::PointerMoved(pos2(640., 660.)), wheel.clone()]);
+        assert_eq!(v.app.state.image_geometry.scale, 1.);
+        v.frame(vec![Event::PointerMoved(v.screen.center())]);
+        v.time += 4.;
+        v.frame(vec![]);
+        let before = v.app.state.image_geometry.scale;
+        v.frame(vec![wheel]);
+        assert!(v.app.state.image_geometry.scale > before);
+        assert_eq!(v.app.overlay.alpha(), 0.);
+        assert!(v.labels.iter().any(|(t, _)| t.starts_with("縮放 ")));
+    }
+
+    #[test]
+    fn narrow_panels_leave_room_and_invalid_fit_waits_for_recovery() {
+        let mut v = Viewer::new(800, 600);
+        v.app.state.persistent_settings.edit_enabled = true;
+        v.app.state.persistent_settings.info_enabled = true;
+        v.frame(vec![]);
+        assert!(v.canvas().left() > 0. && v.canvas().right() < v.screen.right());
+        v.screen.max.x = 320.;
+        v.frame(vec![]);
+        assert!(v.canvas().width() >= 79. && v.canvas().right() < 320.);
+        assert!(v.canvas().is_positive());
+        let s = &mut v.app.state;
+        let before = (s.image_geometry.scale, s.image_geometry.offset);
+        s.reset_image = true;
+        reset_to_canvas(&v.ctx, s, egui::Rect::ZERO);
+        assert_eq!((s.image_geometry.scale, s.image_geometry.offset), before);
+        assert!(s.reset_image);
+        v.screen.max.x = 1280.;
+        v.frame(vec![]);
+        let g = &v.app.state.image_geometry;
+        assert!(was_fitted(v.canvas(), g.dimensions, g.scale, false));
+        assert!(!v.app.state.reset_image);
+    }
+
+    #[test]
+    fn scrub_bar_refits_a_fitted_image_but_keeps_manual_zoom() {
+        for manual in [false, true] {
+            let mut v = Viewer::new(90, 1440);
+            if manual {
+                v.key(Key::Num2);
+            }
+            v.key(Key::S);
+            v.frame(vec![]);
+            assert!(v.canvas().bottom() < v.screen.bottom());
+            let expected = if manual { 2. } else { v.canvas().height() / 1440. };
+            assert_eq!(v.app.state.image_geometry.scale, expected);
+        }
+    }
+
+    #[test]
+    fn loading_hint_waits_for_the_deadline_and_clears_on_delivery() {
+        let mut v = Viewer::new(40, 40);
+        v.time += 4.;
+        let s = &mut v.app.state;
+        let path = s.scrubber.entries[1].clone();
+        s.player.stop();
+        s.current_path = Some(path.clone());
+        s.is_loaded = false;
+        s.send_frame(Frame::UpdateTexture);
+        v.frame(vec![]);
+        assert!(!v.has("載入中　second.jpg"));
+        v.time += 0.16;
+        v.frame(vec![]);
+        assert!(!v.has("載入中　second.jpg"));
+        v.frame(vec![]);
+        assert!(v.has("載入中　second.jpg"));
+        v.app.state.send_frame(Frame::Loaded {
+            load: v.app.state.player.current_load(), path,
+            frame: Box::new(Frame::new_still(DynamicImage::new_rgba8(42, 42))),
+        });
+        v.frame(vec![]);
+        assert!(!v.has("載入中　second.jpg"));
+    }
+
+    #[test]
+    fn page_and_paste_hints_never_reuse_the_folder_counter() {
+        let mut v = Viewer::new(40, 40);
+        v.time += 4.;
+        let path = v.app.state.current_path.clone().unwrap();
+        let s = &mut v.app.state;
+        s.player.stop();
+        s.send_frame(Frame::Item { path: path.clone(), item: 1, count: 5 });
+        s.send_frame(Frame::Loaded {
+            load: s.player.current_load(), path,
+            frame: Box::new(Frame::new_still(DynamicImage::new_rgba8(41, 41))),
+        });
+        v.frame(vec![]);
+        assert!(v.has("第 2 / 5 頁"));
+        let s = &mut v.app.state;
+        s.current_path = None;
+        s.player.stop();
+        s.send_frame(Frame::new_still(DynamicImage::new_rgba8(42, 42)));
+        v.frame(vec![]);
+        assert_eq!(v.app.state.current_image.as_ref().unwrap().width(), 42);
+        assert!(!v.labels.iter().any(|(t, _)| t.contains(" / ")));
+        v.app.state.persistent_settings.pin_controls = true;
+        v.frame(vec![]);
+        assert!(v.has("剪貼簿圖片") && !v.has("1 / 2"));
+    }
 }

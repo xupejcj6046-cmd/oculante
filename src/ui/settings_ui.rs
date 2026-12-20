@@ -16,9 +16,7 @@ pub fn settings_ui(ctx: &Context, state: &mut OculanteState) {
         .show(ctx, |ui| {
             ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 9.;
-                #[cfg(windows)]
-                crate::windows_associations::settings(ui);
-                ui.strong("看圖");
+                ui.heading("看圖");
                 let p = &mut state.persistent_settings;
                 if ui.checkbox(&mut p.auto_scale, "小圖也放大到符合視窗").changed() {
                     state.reset_image = true;
@@ -28,7 +26,7 @@ pub fn settings_ui(ctx: &Context, state: &mut OculanteState) {
                 ui.checkbox(&mut p.show_checker_background, "透明部分顯示棋盤格");
                 ui.checkbox(&mut p.start_maximized, "開啟時最大化");
                 ui.separator();
-                ui.strong("外觀");
+                ui.heading("外觀");
                 let old = p.theme.clone();
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut p.theme, ColorTheme::Dark, "深色");
@@ -52,12 +50,17 @@ pub fn settings_ui(ctx: &Context, state: &mut OculanteState) {
                     apply_theme(state, ctx);
                 }
                 ui.separator();
-                ui.strong("編輯與原圖");
+                ui.heading("編輯與原圖");
                 ui.checkbox(&mut state.persistent_settings.keep_edits, "換圖時沿用目前的編輯");
                 ui.collapsing("管理原圖備份", |ui| originals_ui(ui, state));
                 ui.separator();
+                #[cfg(windows)]
+                crate::windows_associations::settings(ui);
                 ui.strong("常用操作");
-                ui.label("← → 換圖　·　滾輪縮放　·　雙擊全螢幕");
+                let keys = &state.persistent_settings.shortcuts;
+                use crate::shortcuts::InputEvent::{NextImage, PreviousImage};
+                ui.label(format!("{} {} 換圖　·　滾輪縮放　·　雙擊全螢幕",
+                    lookup(keys, &PreviousImage), lookup(keys, &NextImage)));
                 ui.label("點工具列的百分比，切回原始大小。");
                 ui.label("在「編輯」中可調整、畫記、裁切與另存新檔。");
             });

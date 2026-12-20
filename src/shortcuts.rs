@@ -114,7 +114,16 @@ impl Shortcut {
             parts.push("Shift".to_string());
         }
         for k in &self.keys {
-            parts.push(format!("{k:?}"));
+            parts.push(match *k {
+                Key::ArrowLeft => "←",
+                Key::ArrowRight => "→",
+                Key::ArrowUp => "↑",
+                Key::ArrowDown => "↓",
+                Key::Minus => "−",
+                Key::Space => "空白鍵",
+                Key::Escape => "Esc",
+                _ => k.symbol_or_name(),
+            }.to_owned());
         }
         parts.join(" + ")
     }
@@ -332,4 +341,17 @@ pub fn lookup(shortcuts: &Shortcuts, command: &InputEvent) -> String {
         return shortcut.to_string_pretty();
     }
     "None".into()
+}
+
+#[test]
+fn shortcut_labels_use_the_keycaps() {
+    use Key::*;
+    for (key, label) in [
+        (ArrowLeft, "←"), (ArrowRight, "→"), (ArrowUp, "↑"), (ArrowDown, "↓"),
+        (Minus, "−"), (Equals, "="), (Num1, "1"), (Space, "空白鍵"),
+        (OpenBracket, "["), (CloseBracket, "]"),
+    ] {
+        assert_eq!(Shortcut::key(key).to_string_pretty(), label);
+    }
+    assert_eq!(Shortcut::shift_key(ArrowLeft).to_string_pretty(), "Shift + ←");
 }
