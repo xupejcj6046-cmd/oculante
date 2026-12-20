@@ -344,6 +344,23 @@ mod tests {
         assert!(s.take(&i, 18, Path::new("next.jpg"), options()).is_some());
         assert!(s.take(&i, 18, Path::new("next.jpg"), options()).is_none());
     }
+    /// 真的換一次圖，先上傳好的貼圖要用得上
+    #[test]
+    fn upload_staged_for_the_next_image_fits_the_load_that_shows_it() {
+        let (images, _frames) = std::sync::mpsc::channel();
+        let (messages, _messages) = std::sync::mpsc::channel();
+        let mut player = crate::utils::Player::new(images, 4, messages, Default::default());
+        let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("res/tests/test.png");
+        player.load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("res/tests/moss.jpg"));
+        let target = Target {
+            path: p.clone(),
+            load: player.current_load(),
+            options: options(),
+            started: Instant::now(),
+        };
+        player.load(&p);
+        assert!(target.matches(player.current_load(), &p, options()));
+    }
     #[test]
     fn rejects_incomplete_stale_and_replaced_pixels() {
         let i = rgb();

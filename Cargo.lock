@@ -3963,6 +3963,7 @@ dependencies = [
  "icns",
  "image",
  "image-extras",
+ "image-webp",
  "imageproc",
  "img-parts",
  "jpeg2k",

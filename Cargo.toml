@@ -75,6 +75,8 @@ dds-rs = "0.7"
 exr = "1.74"
 gif = "0.14"
 image = { version = "0.25.10", features = ["hdr"] }
+# the one image uses, to limit the memory that its metadata may take
+image-webp = "0.2.4"
 # the bytes of an image of any layout, to draw annotations into it
 bytemuck = "1"
 jpeg2k = { version = "0.10", optional = true, default-features = false, features = [

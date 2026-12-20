@@ -2029,3 +2029,36 @@ fn late_load_error_keeps_the_current_image() {
     assert_eq!(app.failed_load, Some(load));
     assert_eq!(app.state.volatile_settings.recent_images, [kept]);
 }
+
+/// 從清單移除最後一張：播放中的動畫也要停，不然下一格又把圖放回畫面
+#[test]
+fn removing_the_last_image_stops_its_animation() {
+    let mut state = OculanteState::default();
+    state.current_image = Some(Arc::new(DynamicImage::new_rgba8(2, 2)));
+    state.scrubber.entries = vec!["only.gif".into()];
+    crate::utils::clear_image(&mut state);
+    assert!(state.current_image.is_none());
+    assert!(state.close_requested);
+}
+
+/// 載入中貼上或關閉圖片：晚到的舊圖和舊錯誤都不能蓋掉現在的畫面
+#[test]
+fn late_results_do_not_replace_a_pasted_or_closed_image() {
+    let path = std::path::PathBuf::from("slow.jpg");
+    let mut state = OculanteState::default();
+    state.current_image = Some(Arc::new(DynamicImage::new_rgba8(2, 2)));
+    let mut app = OculanteApp::new(state);
+    let load = app.state.player.current_load();
+
+    // what pasting does before it sends the new image
+    app.state.player.stop();
+    app.load_failed(load, &path, false, "old".into());
+    assert!(app.state.current_image.is_some());
+    assert_eq!(app.failed_load, None);
+
+    let load = app.state.player.current_load();
+    crate::utils::close_image(&mut app.state);
+    let frame = Box::new(Frame::new_still(DynamicImage::new_rgba8(5, 5)));
+    app.process_frame(&egui::Context::default(), Frame::Loaded { load, path, frame });
+    assert!(app.state.current_image.is_none());
+}

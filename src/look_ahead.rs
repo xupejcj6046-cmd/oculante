@@ -24,6 +24,61 @@ struct Stamp {
     size: u64,
     modified: SystemTime,
     created: Option<SystemTime>,
+    /// 存檔會把上面兩個時間寫回去，這個由檔案系統自己記，內容一換就會變
+    #[cfg(windows)]
+    changed: i64,
+}
+
+/// The time of the last change to the file or its attributes. `None` where the
+/// file system does not keep it (FAT, exFAT): those files are not predicted.
+#[cfg(windows)]
+fn change_time(path: &Path) -> Option<i64> {
+    use std::os::windows::io::AsRawHandle;
+    // FILE_BASIC_INFO, class 0 of GetFileInformationByHandleEx
+    #[repr(C)]
+    #[derive(Default)]
+    struct BasicInfo {
+        creation: i64,
+        access: i64,
+        write: i64,
+        change: i64,
+        attributes: u32,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandleEx(
+            file: std::os::windows::io::RawHandle,
+            class: i32,
+            info: *mut BasicInfo,
+            size: u32,
+        ) -> i32;
+    }
+    let file = File::open(path).ok()?;
+    let mut info = BasicInfo::default();
+    // SAFETY: the handle is open for the whole call, info is writable and its
+    // layout and size are those of FILE_BASIC_INFO.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            0,
+            &mut info,
+            std::mem::size_of::<BasicInfo>() as u32,
+        )
+    };
+    (ok != 0 && info.change != 0).then_some(info.change)
+}
+
+/// The change time of a file on a disk of this machine. `None` elsewhere, asking
+/// a network share that is gone would block the window.
+pub(crate) fn content_version(path: &Path) -> Option<i64> {
+    #[cfg(windows)]
+    if let Ok(path) = std::path::absolute(path)
+        && local(&path)
+    {
+        return change_time(&path);
+    }
+    _ = path;
+    None
 }
 
 #[cfg(windows)]
@@ -46,6 +101,8 @@ fn stamp(path: &Path) -> Option<Stamp> {
         size: m.len(),
         modified: m.modified().ok()?,
         created: m.created().ok(),
+        #[cfg(windows)]
+        changed: change_time(path)?,
     })
 }
 
@@ -512,6 +569,75 @@ mod tests {
         assert!(s.claim(&p, opts, MAX_DECODED).is_none());
         std::fs::remove_file(p).unwrap();
         std::fs::remove_dir(d).unwrap();
+    }
+
+    /// 換成另一張圖（後面補零），大小和三個時間都跟原來一樣
+    #[cfg(windows)]
+    fn replace_keeping_size_and_times(p: &Path) {
+        use std::os::windows::fs::FileTimesExt;
+        let before = std::fs::metadata(p).unwrap();
+        let mut bytes = std::fs::read(sample("test.jpg")).unwrap();
+        assert!(bytes.len() as u64 <= before.len());
+        bytes.resize(before.len() as usize, 0);
+        std::thread::sleep(Duration::from_millis(30));
+        std::fs::write(p, &bytes).unwrap();
+        File::options().write(true).open(p).unwrap().set_times(std::fs::FileTimes::new()
+            .set_accessed(before.accessed().unwrap())
+            .set_modified(before.modified().unwrap())
+            .set_created(before.created().unwrap())).unwrap();
+        let after = std::fs::metadata(p).unwrap();
+        assert_eq!((before.len(), before.modified().unwrap(), before.created().unwrap()),
+            (after.len(), after.modified().unwrap(), after.created().unwrap()));
+    }
+
+    /// 看過的圖在快取裡，檔案換掉後切回來要重讀；沒換就照用快取
+    #[cfg(windows)]
+    #[test]
+    fn cached_image_of_a_replaced_file_is_read_again() {
+        use crate::utils::{Player, current_frame};
+        let p = std::env::temp_dir().join(format!("oc-cached-{}.jpg", std::process::id()));
+        std::fs::copy(sample("moss.jpg"), &p).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (msg, _messages) = std::sync::mpsc::channel();
+        let mut player = Player::new(tx, 12, msg, DecoderSettings::default());
+        let shown = |player: &Player| loop {
+            let f = rx.recv_timeout(Duration::from_secs(20)).unwrap();
+            if let Some((Frame::Still(img), _)) = current_frame(f, player.current_load()) {
+                break img;
+            }
+        };
+        player.load(&p);
+        let first = shown(&player);
+        player.cache.insert(&p, 0, Arc::clone(&first));
+        player.load(&sample("test.png"));
+        player.load(&p);
+        let unchanged = Arc::ptr_eq(&first, &shown(&player));
+        player.load(&sample("test.png"));
+        replace_keeping_size_and_times(&p);
+        player.load(&p);
+        let second = shown(&player);
+        std::fs::remove_file(&p).unwrap();
+        assert!(unchanged, "an unchanged file comes from the cache");
+        let size = |img: &DynamicImage| (img.width(), img.height());
+        let expected = image::image_dimensions(sample("test.jpg")).unwrap();
+        assert_ne!(size(&first), expected);
+        assert_eq!(size(&second), expected, "a replaced file is read again");
+    }
+
+    /// 內容換掉、大小和三個時間都還原：預讀好的舊圖不能拿來用
+    #[cfg(windows)]
+    #[test]
+    fn replaced_file_with_the_same_size_and_times_rejects_the_prediction() {
+        let p = std::env::temp_dir().join(format!("oc-same-times-{}.jpg", std::process::id()));
+        std::fs::copy(sample("moss.jpg"), &p).unwrap();
+        let opts = DecoderSettings::default();
+        let job = Job { id: 0, path: p.clone(), opts, cap: MAX_DECODED };
+        let s = LookAhead::default();
+        s.0.lock().unwrap().ready = Some(prepare(&job, || true).unwrap());
+        replace_keeping_size_and_times(&p);
+        let claimed = s.claim(&p, opts, MAX_DECODED).is_some();
+        std::fs::remove_file(&p).unwrap();
+        assert!(!claimed);
     }
 
     #[cfg(windows)]

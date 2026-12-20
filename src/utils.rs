@@ -338,6 +338,8 @@ pub struct Player {
     pub cache: Cache,
     pub(crate) ready_load: bool,
     watcher: HashMap<PathBuf, SystemTime>,
+    /// 讀檔當時檔案系統記的變更時間，切回看過的圖時用來確認檔案沒被換掉
+    versions: HashMap<PathBuf, i64>,
     decoder_opts: DecoderSettings,
     /// Counts the loads, so a thread can tell that a newer load overtook it
     loads: Arc<std::sync::atomic::AtomicUsize>,
@@ -359,6 +361,7 @@ impl Player {
             cache: Cache::new(cache_size),
             ready_load: false,
             watcher: Default::default(),
+            versions: Default::default(),
             decoder_opts,
             loads: Default::default(),
         }
@@ -397,13 +400,21 @@ impl Player {
         debug!("Stopping player on load");
         self.ready_load = false;
         use crate::look_ahead::Claim;
+        // Asked before the file is read: if it changes meanwhile, it is read again next time
+        if let Some(version) = crate::look_ahead::content_version(img_location)
+            && self.versions.insert(img_location.to_owned(), version)
+                .is_some_and(|known| known != version)
+        {
+            debug!("{} was replaced, not using the cache", img_location.display());
+            self.cache.data.retain(|(p, _), _| p != img_location);
+        }
         let cached = self.cache.get(img_location, item);
         let ahead = if cached.is_none() && item == 0 && forced_frame_source.is_none() {
             self.cache.ahead.claim(img_location, self.decoder_opts, self.cache.spare_bytes())
         } else {
             None
         };
-        self.stop();
+        self.halt();
         let (stop_sender, stop_receiver): (Sender<()>, Receiver<()>) = mpsc::channel();
         self.stop_sender = stop_sender;
         self.send_image_count(img_location, item);
@@ -497,7 +508,16 @@ impl Player {
         }
     }
 
+    /// 停止目前的載入，已經送出或晚到的結果也作廢（見 `current_frame`）
     pub fn stop(&self) {
+        self.halt();
+        // the thread may be past its last look at the stop signal
+        self.loads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// 只叫執行緒停下。接著就要載入別張時用：編號由新的載入加一，多加一次
+    /// 會讓先上傳好的下一張貼圖對不上（見 `staged_image`）
+    fn halt(&self) {
         self.cache.ahead.cancel();
         _ = self.stop_sender.send(());
     }
@@ -1347,9 +1367,12 @@ pub fn clear_image(state: &mut OculanteState) {
     let next_img = state.scrubber.remove_current();
     debug!("Clearing image. Next is {}", next_img.display());
     if state.scrubber.entries.is_empty() {
+        state.player.stop();
         state.current_image = None;
         state.current_path = None;
         state.image_metadata = None;
+        // 播放中的動畫也停掉，跟 close_image 一樣
+        state.close_requested = true;
         return;
     }
     // prevent reload if at last or first
@@ -2068,4 +2091,22 @@ fn load_error_tells_a_deleted_file_from_an_offline_folder() {
         assert_eq!(error, (7, path, expected));
     }
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// 停止後，那次載入已經送出或晚到的結果都不算數
+#[test]
+fn stop_drops_the_results_of_the_load_it_stopped() {
+    let (image_sender, images) = mpsc::channel();
+    let (message_sender, _messages) = mpsc::channel();
+    let mut player = Player::new(image_sender, 4, message_sender, DecoderSettings::default());
+    player.load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("res/tests/moss.jpg"));
+    let frame = loop {
+        let frame = images.recv_timeout(std::time::Duration::from_secs(20)).unwrap();
+        if matches!(frame, Frame::Loaded { .. }) {
+            break frame;
+        }
+    };
+    assert!(current_frame(frame.clone(), player.current_load()).is_some());
+    player.stop();
+    assert!(current_frame(frame, player.current_load()).is_none());
 }

@@ -25,6 +25,9 @@ pub fn icc_profile(path: &Path, extension: &str) -> Option<Vec<u8>> {
             "avif" | "heif" | "heic" | "hif" => isobmff_icc(&std::fs::read(path)?),
             _ => {
                 let mut reader = ImageReader::open(path)?.with_guessed_format()?;
+                if reader.format() == Some(image::ImageFormat::WebP) {
+                    return Ok(crate::image_loader::webp_metadata(path)?.icc_profile()?);
+                }
                 reader.no_limits();
                 reader.into_decoder()?.icc_profile()?
             }

@@ -1326,9 +1326,25 @@ fn orientation_of(path: &Path) -> Result<image::metadata::Orientation> {
             .and_then(|value| Orientation::from_exif(value as u8));
         return Ok(orientation.unwrap_or(Orientation::NoTransforms));
     }
+    if reader.format() == Some(image::ImageFormat::WebP) {
+        let exif = webp_metadata(path)?.exif_metadata()?;
+        return Ok(exif
+            .and_then(|exif| Orientation::from_exif_chunk(&exif))
+            .unwrap_or(Orientation::NoTransforms));
+    }
     let mut reader = reader;
     reader.no_limits();
     Ok(reader.into_decoder()?.orientation()?)
+}
+
+/// For the metadata of a WebP file. The library allocates the length that a chunk
+/// claims, up to 4 GiB, before it reads it. No chunk is larger than its file.
+pub fn webp_metadata(path: &Path) -> Result<image_webp::WebPDecoder<BufReader<File>>> {
+    let file = File::open(path)?;
+    let length = file.metadata()?.len();
+    let mut decoder = image_webp::WebPDecoder::new(BufReader::new(file))?;
+    decoder.set_memory_limit(usize::try_from(length)?);
+    Ok(decoder)
 }
 
 /// Decodes with the image library, which by default refuses images that need
@@ -1740,6 +1756,43 @@ fn webp_rgb(bytes: &[u8], decoder: &impl ImageDecoder) -> Option<DynamicImage> {
         return None;
     }
     RgbImage::from_raw(w, h, buf).map(DynamicImage::ImageRgb8)
+}
+
+/// ICCP、EXIF 寫著比檔案還大的長度，放在外層或動畫區塊裡都一樣：
+/// 不照那個長度要記憶體
+#[test]
+fn webp_metadata_longer_than_the_file_is_refused() {
+    let good = std::fs::read("res/tests/mohsen-karimi.webp").unwrap();
+    let path = std::env::temp_dir().join(format!("oc-bad-chunk-{}.webp", std::process::id()));
+    let mut errors = Vec::new();
+    for kind in [b"ICCP", b"EXIF"] {
+        for in_animation in [false, true] {
+            let mut bytes = good.clone();
+            // the sample has a profile already, rename that chunk
+            let at = bytes.windows(4).position(|w| w == b"ICCP").unwrap();
+            bytes[at..at + 4].copy_from_slice(b"JUNK");
+            let mut chunk = kind.to_vec();
+            chunk.extend_from_slice(&0x7fff_fff0u32.to_le_bytes());
+            chunk.extend_from_slice(&[0; 16]);
+            if in_animation {
+                bytes.extend_from_slice(b"ANMF");
+                bytes.extend_from_slice(&(16 + chunk.len() as u32).to_le_bytes());
+                bytes.extend_from_slice(&[0; 16]);
+            }
+            bytes.extend_from_slice(&chunk);
+            let riff = bytes.len() as u32 - 8;
+            bytes[4..8].copy_from_slice(&riff.to_le_bytes());
+            std::fs::write(&path, &bytes).unwrap();
+            if kind == b"EXIF" {
+                errors.push(format!("{:#}", orientation_of(&path).unwrap_err()));
+            } else {
+                assert!(color_profile::icc_profile(&path, "webp").is_none());
+            }
+        }
+    }
+    std::fs::remove_file(&path).unwrap();
+    // not "failed to fill whole buffer", that comes after the memory was taken
+    assert!(errors.iter().all(|e| e.to_lowercase().contains("memory limit")), "{errors:?}");
 }
 
 #[cfg(all(windows, test))]
