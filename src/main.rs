@@ -11,7 +11,7 @@ use log::{LevelFilter, error};
 use oculante::app::OculanteApp;
 use oculante::appstate::OculanteState;
 use oculante::utils::{Frame, open_paths, path_from_arg, request_repaint};
-use oculante::window_config::build_window_settings;
+use oculante::window_config::{build_window_settings, startup_placement};
 
 fn main() -> eframe::Result<()> {
     let mut builder = Builder::from_default_env();
@@ -99,6 +99,14 @@ fn main() -> eframe::Result<()> {
     }
 
     let ws = build_window_settings(&state);
+    // 視窗開在滑鼠所在螢幕的正中間，記下來的大小比螢幕大就縮進去。最大化時由系統放。
+    let placement = (!ws.maximized)
+        .then(|| startup_placement((ws.width, ws.height), ws.decorations))
+        .flatten();
+    let inner_size = placement.map_or([ws.width as f32, ws.height as f32], |p| p.inner_size);
+    // 最大化的視窗先顯示會看到它從一般大小跳成最大，照原本的時機顯示
+    #[cfg(windows)]
+    let early_background = (!ws.maximized).then_some(state.persistent_settings.background_color);
 
     // On Windows the font scan can run while winit and the driver start.
     #[cfg(windows)]
@@ -118,7 +126,7 @@ fn main() -> eframe::Result<()> {
     };
 
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([ws.width as f32, ws.height as f32])
+        .with_inner_size(inner_size)
         .with_min_inner_size([
             ws.min_size.map(|s| s.0).unwrap_or(100) as f32,
             ws.min_size.map(|s| s.1).unwrap_or(100) as f32,
@@ -129,6 +137,9 @@ fn main() -> eframe::Result<()> {
 
     if let Some(icon) = icon {
         viewport = viewport.with_icon(Arc::new(icon));
+    }
+    if let Some(placement) = placement {
+        viewport = viewport.with_position(placement.position);
     }
 
     let options = eframe::NativeOptions {
@@ -158,11 +169,20 @@ fn main() -> eframe::Result<()> {
         Ok(())
     }
 
+    // 視窗一建好就顯示，不等驅動載入完、第一格畫好
+    #[cfg(windows)]
+    if let Some(background) = early_background {
+        oculante::early_window::show_window_before_first_frame(background);
+    }
+
     #[cfg(windows)]
     return eframe::run_native(
         "oculante",
         options,
-        Box::new(move |cc| Ok(Box::new(app.attach_window(&cc.egui_ctx)))),
+        Box::new(move |cc| {
+            oculante::early_window::done();
+            Ok(Box::new(app.attach_window(&cc.egui_ctx)))
+        }),
     );
 
     #[cfg(not(any(windows, target_os = "macos")))]

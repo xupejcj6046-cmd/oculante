@@ -4,6 +4,8 @@ pub(crate) mod cache;
 pub(crate) mod color_profile;
 pub(crate) mod comparelist;
 pub(crate) mod desktop_theme;
+#[cfg(windows)]
+pub mod early_window;
 pub(crate) mod glow_renderer;
 pub mod image_editing;
 pub mod image_loader;
