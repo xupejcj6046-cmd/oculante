@@ -99,6 +99,10 @@ pub struct OculanteState {
     pub current_image: Option<std::sync::Arc<DynamicImage>>,
     /// The image shown is a frame of an animation that has more than one
     pub animated: bool,
+    /// 動圖檔案自己寫著無限重複（還沒讀完也先當成會重複）
+    pub animation_file_loops: bool,
+    /// 按了重播，下一格從動圖第一格開始
+    pub replay_requested: bool,
     /// 簡單編輯覆蓋存檔後重新讀這個檔，它的 .oculante 編輯已經存進檔案裡，不要再套一次
     pub skip_saved_edits: Option<PathBuf>,
     /// 畫面上這張圖是從哪個檔案讀來的。換圖時 current_path 先換、圖還是舊的，
@@ -136,6 +140,20 @@ pub struct OculanteState {
 }
 
 impl OculanteState {
+    /// 動圖播完會不會從頭再播。沒切過就照檔案寫的
+    pub fn animation_repeats(&self) -> bool {
+        self.persistent_settings
+            .repeat_animation
+            .unwrap_or(self.animation_file_loops)
+    }
+
+    /// 切換重複播，回傳切換後是不是開著
+    pub fn toggle_animation_repeat(&mut self) -> bool {
+        let on = !self.animation_repeats();
+        self.persistent_settings.repeat_animation = Some(on);
+        on
+    }
+
     pub fn send_message_info(&self, msg: &str) {
         _ = self.message_channel.0.send(Message::info(msg));
     }
@@ -267,6 +285,8 @@ impl Default for OculanteState {
             mouse_delta: Default::default(),
             current_image: Default::default(),
             animated: false,
+            animation_file_loops: true,
+            replay_requested: false,
             skip_saved_edits: None,
             shown_path: None,
             close_requested: false,

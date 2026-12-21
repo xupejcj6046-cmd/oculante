@@ -60,6 +60,9 @@ pub struct PersistentSettings {
     pub show_scrub_bar: bool,
     pub pin_controls: bool,
     pub wrap_folder: bool,
+    /// 動圖播完要不要從頭再播：開是一直重複，關是播一次停在最後一格。
+    /// 沒切過（舊設定檔也是）就照檔案寫的播放次數
+    pub repeat_animation: Option<bool>,
     /// Whether to keep the image edit stack
     pub keep_edits: bool,
     pub title_format: String,
@@ -116,6 +119,7 @@ impl Default for PersistentSettings {
             show_scrub_bar: Default::default(),
             pin_controls: false,
             wrap_folder: true,
+            repeat_animation: None,
             keep_edits: Default::default(),
             title_format: "{APP} | {VERSION} | {FULLPATH}".into(),
             info_enabled: Default::default(),
@@ -159,9 +163,11 @@ impl PersistentSettings {
             );
         debug!("Loaded persistent settings: {}", config_path.display());
 
-        Ok(serde_json::from_reader::<_, PersistentSettings>(
+        let mut settings = serde_json::from_reader::<_, PersistentSettings>(
             std::io::BufReader::new(File::open(config_path)?),
-        )?)
+        )?;
+        crate::shortcuts::add_missing_defaults(&mut settings.shortcuts);
+        Ok(settings)
     }
 
     pub fn save_blocking(&self) -> Result<()> {
@@ -285,4 +291,21 @@ fn old_viewer_settings_default_to_auto_hide() {
     settings.pin_controls = true;
     let saved = serde_json::to_string(&settings).unwrap();
     assert!(serde_json::from_str::<PersistentSettings>(&saved).unwrap().pin_controls);
+}
+
+/// 舊設定檔沒有重複播的設定：照檔案的播放次數。切過之後會記住
+#[test]
+fn old_settings_repeat_animations_as_the_file_says() {
+    let mut old = serde_json::to_value(PersistentSettings::default()).unwrap();
+    old.as_object_mut().unwrap().remove("repeat_animation");
+    let mut settings: PersistentSettings = serde_json::from_value(old).unwrap();
+    assert_eq!(settings.repeat_animation, None);
+    for choice in [Some(false), Some(true), None] {
+        settings.repeat_animation = choice;
+        let saved = serde_json::to_string(&settings).unwrap();
+        assert_eq!(
+            serde_json::from_str::<PersistentSettings>(&saved).unwrap().repeat_animation,
+            choice
+        );
+    }
 }

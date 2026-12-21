@@ -48,6 +48,10 @@ pub enum InputEvent {
     /// The next image of a file that holds several
     NextItem,
     PreviousItem,
+    /// 動圖從第一格重播
+    ReplayAnimation,
+    /// 動圖播完要不要從頭再播
+    RepeatAnimation,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -255,7 +259,20 @@ pub fn default_shortcuts() -> Shortcuts {
     s.insert(InputEvent::Paste, Shortcut::ctrl_key(V));
     s.insert(InputEvent::Copy, Shortcut::ctrl_key(C));
     s.insert(InputEvent::CopyPath, Shortcut::ctrl_shift_key(C));
+    // MPV 用 Home 回開頭、大寫 L 切換重複；這裡 Home 已經是第一張圖，重播改用 Shift + Home
+    s.insert(InputEvent::ReplayAnimation, Shortcut::shift_key(Home));
+    s.insert(InputEvent::RepeatAnimation, Shortcut::shift_key(L));
     s
+}
+
+/// 設定檔沒有的動作（例如舊設定檔沒有後來加的動作）補上預設鍵。
+/// 那組鍵已經被別的動作用掉就不補，不搶使用者自己設的鍵。
+pub fn add_missing_defaults(shortcuts: &mut Shortcuts) {
+    for (event, shortcut) in default_shortcuts() {
+        if !shortcuts.contains_key(&event) && !shortcuts.values().any(|s| *s == shortcut) {
+            shortcuts.insert(event, shortcut);
+        }
+    }
 }
 
 /// Check if a shortcut's command is currently triggered, reading from egui input.
@@ -276,13 +293,14 @@ pub fn key_pressed(ctx: &egui::Context, state: &mut OculanteState, command: Inpu
     let shortcut = match state.persistent_settings.shortcuts.get(&command) {
         Some(s) => s,
         None => {
-            warn!("Command not registered: '{:?}'", command);
+            let shortcuts = &mut state.persistent_settings.shortcuts;
             if let Some(default) = default_shortcuts().get(&command) {
-                info!("Inserted default shortcut for: {:?}", command);
-                state
-                    .persistent_settings
-                    .shortcuts
-                    .insert(command, default.clone());
+                // 預設鍵被別的動作用掉時不補，免得一按兩個動作一起做
+                if !shortcuts.values().any(|s| s == default) {
+                    warn!("Command not registered: '{:?}'", command);
+                    info!("Inserted default shortcut for: {:?}", command);
+                    shortcuts.insert(command, default.clone());
+                }
             } else {
                 error!(
                     "No default shortcut for {:?}. Please report this as a bug.",
@@ -354,4 +372,61 @@ fn shortcut_labels_use_the_keycaps() {
         assert_eq!(Shortcut::key(key).to_string_pretty(), label);
     }
     assert_eq!(Shortcut::shift_key(ArrowLeft).to_string_pretty(), "Shift + ←");
+}
+
+/// 重播、重複播的鍵不跟其他預設鍵重複，也不會因為沒按 Shift 就觸發換圖
+#[test]
+fn animation_keys_do_not_clash() {
+    let defaults = default_shortcuts();
+    let replay = &defaults[&InputEvent::ReplayAnimation];
+    let repeat = &defaults[&InputEvent::RepeatAnimation];
+    assert_eq!(replay.to_string_pretty(), "Shift + Home");
+    assert_eq!(repeat.to_string_pretty(), "Shift + L");
+    for (event, shortcut) in &defaults {
+        if !matches!(event, InputEvent::ReplayAnimation | InputEvent::RepeatAnimation) {
+            assert_ne!(shortcut, replay, "{event:?}");
+            assert_ne!(shortcut, repeat, "{event:?}");
+        }
+    }
+    // Home 單按還是第一張圖
+    assert_eq!(defaults[&InputEvent::FirstImage], Shortcut::key(Key::Home));
+}
+
+/// 舊設定檔沒有新動作就補預設鍵；使用者已經把那組鍵給別的動作就不補
+#[test]
+fn old_settings_get_the_new_keys_unless_taken() {
+    let mut old = default_shortcuts();
+    old.remove(&InputEvent::ReplayAnimation);
+    old.remove(&InputEvent::RepeatAnimation);
+    let mut filled = old.clone();
+    add_missing_defaults(&mut filled);
+    assert_eq!(filled, default_shortcuts());
+
+    // 使用者把 Shift + L 設給「離開」
+    let mut taken = old;
+    taken.insert(InputEvent::Quit, Shortcut::shift_key(Key::L));
+    add_missing_defaults(&mut taken);
+    assert!(!taken.contains_key(&InputEvent::RepeatAnimation));
+    assert_eq!(taken[&InputEvent::Quit], Shortcut::shift_key(Key::L));
+    assert!(taken.contains_key(&InputEvent::ReplayAnimation));
+    // 按下時也不會把被占用的鍵補回去
+    let ctx = egui::Context::default();
+    let mut state = OculanteState::default();
+    state.persistent_settings.shortcuts = taken;
+    let press = egui::RawInput {
+        events: vec![egui::Event::Key {
+            key: Key::L,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::SHIFT,
+        }],
+        ..Default::default()
+    };
+    let mut output = ctx.run_ui(press, |ui| {
+        assert!(!key_pressed(ui.ctx(), &mut state, InputEvent::RepeatAnimation));
+        assert!(key_pressed(ui.ctx(), &mut state, InputEvent::Quit));
+    });
+    output.textures_delta.clear();
+    assert!(!state.persistent_settings.shortcuts.contains_key(&InputEvent::RepeatAnimation));
 }

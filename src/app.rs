@@ -124,8 +124,31 @@ impl Animation {
         self.frames.push((image, Self::delay(delay_ms)));
     }
 
+    /// 要播幾次，`None` 是一直重複。重複播開著就一直播，關著播一次，沒切過照檔案
+    fn plays_for(&self, repeat: Option<bool>) -> Option<u32> {
+        match repeat {
+            Some(true) => None,
+            Some(false) => Some(1),
+            None => self.plays,
+        }
+    }
+
+    /// 回到第一格重新播，回傳第一格
+    fn restart(&mut self, now: Instant) -> Option<Arc<DynamicImage>> {
+        let (image, delay) = self.frames.first().map(|(i, d)| (i.clone(), *d))?;
+        self.current = 0;
+        self.played = 0;
+        self.finished = false;
+        self.next_switch = now + delay;
+        Some(image)
+    }
+
     /// The frame to show now, if it is time for a new one
-    fn advance(&mut self, now: Instant) -> Option<Arc<DynamicImage>> {
+    fn advance(&mut self, now: Instant, repeat: Option<bool>) -> Option<Arc<DynamicImage>> {
+        // 播完停住後才打開重複播：從第一格接著播
+        if self.finished && self.frames.len() > 1 && self.plays_for(repeat).is_none() {
+            return self.restart(now);
+        }
         if self.frames.len() < 2 || self.finished || now < self.next_switch {
             return None;
         }
@@ -134,7 +157,7 @@ impl Animation {
             self.current = next;
         } else if self.complete {
             self.played += 1;
-            if self.plays.is_some_and(|plays| self.played >= plays) {
+            if self.plays_for(repeat).is_some_and(|plays| self.played >= plays) {
                 self.finished = true;
                 return None;
             }
@@ -1008,22 +1031,24 @@ impl eframe::App for OculanteApp {
         }
 
         // Show the next frame of an animation when it is due, and come back for the one after
+        let replay = std::mem::take(&mut self.state.replay_requested);
         if let Some(animation) = &mut self.animation {
             let now = Instant::now();
+            let repeat = self.state.persistent_settings.repeat_animation;
             let was_playing = !animation.finished;
-            if let Some(image) = animation.advance(now) {
+            let image = if replay {
+                animation.restart(now)
+            } else {
+                animation.advance(now, repeat)
+            };
+            if let Some(image) = image {
                 self.state.current_image = Some(image);
                 self.texture_dirty = true;
             }
-            if was_playing && animation.finished {
-                let times = match animation.plays {
-                    Some(1) => "once".to_string(),
-                    Some(plays) => format!("{plays} times"),
-                    None => "forever".to_string(),
-                };
-                self.state.toasts.info(format!(
-                    "The animation has ended, the file asks to play it {times}"
-                ));
+            // 自己關掉重複播的不用再說；照檔案次數停下來的說一聲，不然像是當掉
+            if was_playing && animation.finished && repeat.is_none() {
+                let plays = animation.plays.unwrap_or(1);
+                self.state.toasts.info(format!("動圖播完了（檔案設定播 {plays} 次）"));
             }
             if let Some(wait) = animation.wake_in(now) {
                 ctx.request_repaint_after(wait);
@@ -1144,6 +1169,10 @@ impl eframe::App for OculanteApp {
             .animation
             .as_ref()
             .is_some_and(|animation| animation.frames.len() > 1);
+        self.state.animation_file_loops = self
+            .animation
+            .as_ref()
+            .is_none_or(|animation| animation.plays.is_none());
         let state = &mut self.state;
 
         // Interactions affect a floating window first rather than what's under it, escape for example
@@ -1382,6 +1411,19 @@ impl eframe::App for OculanteApp {
             }
             if key_pressed(ctx, state, LastImage) {
                 last_image(state);
+            }
+            if key_pressed(ctx, state, ReplayAnimation) && state.animated {
+                state.replay_requested = true;
+                ctx.request_repaint();
+            }
+            if key_pressed(ctx, state, RepeatAnimation) && state.animated {
+                let on = state.toggle_animation_repeat();
+                state.send_message_info(if on {
+                    "重複播放：開"
+                } else {
+                    "重複播放：關，播完停在最後一格"
+                });
+                ctx.request_repaint();
             }
             if key_pressed(ctx, state, NextItem)
                 && let Some(next) = state
@@ -2044,6 +2086,116 @@ fn removing_the_last_image_stops_its_animation() {
     crate::utils::clear_image(&mut state);
     assert!(state.current_image.is_none());
     assert!(state.close_requested);
+}
+
+/// 三格的動圖，每格 100 毫秒，每格的紅色值就是第幾格
+#[cfg(test)]
+fn three_frames(plays: Option<u32>, start: Instant) -> Animation {
+    let mut a = Animation::new();
+    for v in 0..3 {
+        let pixel = image::Rgba([v, 0, 0, 255]);
+        a.push(Arc::new(image::RgbaImage::from_pixel(1, 1, pixel).into()), 100);
+    }
+    a.complete = true;
+    a.plays = plays;
+    a.next_switch = start + Duration::from_millis(100);
+    a
+}
+
+#[cfg(test)]
+fn frame_number(image: Option<Arc<DynamicImage>>) -> Option<u8> {
+    image.map(|i| i.to_rgba8().get_pixel(0, 0)[0])
+}
+
+/// 重複播關著：播完停在最後一格，之後不再換格，也不再排下次喚醒
+#[test]
+fn repeat_off_stops_on_the_last_frame() {
+    let t0 = Instant::now();
+    let at = |ms| t0 + Duration::from_millis(ms);
+    // 檔案寫無限重複，使用者關掉重複播
+    let mut a = three_frames(None, t0);
+    assert_eq!(frame_number(a.advance(at(100), Some(false))), Some(1));
+    assert_eq!(frame_number(a.advance(at(200), Some(false))), Some(2));
+    assert_eq!(frame_number(a.advance(at(300), Some(false))), None);
+    assert!(a.finished);
+    assert_eq!(a.current, 2, "停在最後一格");
+    assert_eq!(frame_number(a.advance(at(900), Some(false))), None);
+    assert_eq!(a.wake_in(at(900)), None);
+}
+
+/// 重複播開著：播到最後一格後繞回第一格，檔案寫只播一次也一樣
+#[test]
+fn repeat_on_wraps_around() {
+    let t0 = Instant::now();
+    let at = |ms| t0 + Duration::from_millis(ms);
+    for file in [Some(1), Some(3), None] {
+        let mut a = three_frames(file, t0);
+        let shown: Vec<_> = (1..=7)
+            .map(|step| frame_number(a.advance(at(step * 100), Some(true))))
+            .collect();
+        assert_eq!(
+            shown,
+            [Some(1), Some(2), Some(0), Some(1), Some(2), Some(0), Some(1)],
+            "{file:?}"
+        );
+        assert!(!a.finished);
+    }
+    // 沒切過：照檔案，寫播 2 次就播 2 次
+    let mut a = three_frames(Some(2), t0);
+    let shown: Vec<_> = (1..=7)
+        .map(|step| frame_number(a.advance(at(step * 100), None)))
+        .collect();
+    assert_eq!(shown, [Some(1), Some(2), Some(0), Some(1), Some(2), None, None]);
+    assert!(a.finished);
+}
+
+/// 重播：播到一半、播完停住都回到第一格，從頭照常播；停住後才打開重複播也從頭播
+#[test]
+fn replay_goes_back_to_the_first_frame() {
+    let t0 = Instant::now();
+    let at = |ms| t0 + Duration::from_millis(ms);
+    let mut a = three_frames(None, t0);
+    assert_eq!(frame_number(a.advance(at(100), Some(false))), Some(1));
+    // 播到一半
+    assert_eq!(frame_number(a.restart(at(150))), Some(0));
+    assert_eq!(a.current, 0);
+    assert_eq!(frame_number(a.advance(at(200), Some(false))), None, "第一格要停滿 100 毫秒");
+    assert_eq!(frame_number(a.advance(at(250), Some(false))), Some(1));
+    assert_eq!(frame_number(a.advance(at(350), Some(false))), Some(2));
+    assert_eq!(frame_number(a.advance(at(450), Some(false))), None);
+    assert!(a.finished);
+    // 播完停住後重播
+    assert_eq!(frame_number(a.restart(at(1000))), Some(0));
+    assert!(!a.finished);
+    assert_eq!(a.wake_in(at(1000)), Some(Duration::from_millis(100)));
+    assert_eq!(frame_number(a.advance(at(1100), Some(false))), Some(1));
+    assert_eq!(frame_number(a.advance(at(1200), Some(false))), Some(2));
+    assert_eq!(frame_number(a.advance(at(1300), Some(false))), None);
+    assert!(a.finished, "重播後一樣只播一次");
+    // 停住後打開重複播：從第一格接著播
+    assert_eq!(frame_number(a.advance(at(2000), Some(true))), Some(0));
+    assert_eq!(frame_number(a.advance(at(2100), Some(true))), Some(1));
+    // 還沒解完的動圖也能重播
+    let mut partial = Animation::new();
+    assert_eq!(frame_number(partial.restart(t0)), None);
+    partial.push(three_frames(None, t0).frames[0].0.clone(), 100);
+    assert_eq!(frame_number(partial.restart(t0)), Some(0));
+}
+
+/// 重複播按鈕亮不亮：沒切過看檔案，切過就照使用者的
+#[test]
+fn the_repeat_button_shows_what_will_happen() {
+    let mut state = OculanteState::default();
+    state.persistent_settings.repeat_animation = None;
+    state.animation_file_loops = true;
+    assert!(state.animation_repeats());
+    assert!(!state.toggle_animation_repeat());
+    assert_eq!(state.persistent_settings.repeat_animation, Some(false));
+    assert!(state.toggle_animation_repeat());
+    assert_eq!(state.persistent_settings.repeat_animation, Some(true));
+    state.persistent_settings.repeat_animation = None;
+    state.animation_file_loops = false;
+    assert!(!state.animation_repeats());
 }
 
 /// 載入中貼上或關閉圖片：晚到的舊圖和舊錯誤都不能蓋掉現在的畫面

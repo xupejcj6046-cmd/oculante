@@ -194,6 +194,8 @@ pub(super) enum Action {
     Open,
     Prev,
     Next,
+    Replay,
+    Repeat,
     Fit,
     Smaller,
     Actual,
@@ -205,9 +207,11 @@ pub(super) enum Action {
 }
 use self::Action::*;
 
-const ROW: [Action; 11] = [
-    Open, Prev, Next, Fit, Smaller, Actual, Larger, Edit, Info, Full, More,
+const ROW: [Action; 13] = [
+    Open, Prev, Next, Replay, Repeat, Fit, Smaller, Actual, Larger, Edit, Info, Full, More,
 ];
+/// 只有動圖才有的按鈕
+const ANIM: [Action; 2] = [Replay, Repeat];
 const FILES: [Action; 3] = [Open, Prev, Next];
 const WINDOW: [Action; 1] = [Full];
 const VIEW: [Action; 5] = [Fit, Smaller, Actual, Larger, Info];
@@ -232,6 +236,8 @@ impl Action {
             Open => "開啟",
             Prev => CARET_LEFT,
             Next => CARET_RIGHT,
+            Replay => "重播",
+            Repeat => "重複",
             Fit => "看整張",
             Smaller => "−",
             Actual => "0000%",
@@ -247,6 +253,8 @@ impl Action {
             Open => ("開啟圖片（按住 Shift 從目前資料夾開始）", Some(Browse)),
             Prev => ("上一張", Some(PreviousImage)),
             Next => ("下一張", Some(NextImage)),
+            Replay => ("從第一格重播", Some(ReplayAnimation)),
+            Repeat => ("重複播放：播完從頭再播", Some(RepeatAnimation)),
             Fit => ("看整張", Some(ResetView)),
             Smaller => ("縮小", Some(ZoomOut)),
             Actual => ("原始大小 100%", Some(ZoomActualSize)),
@@ -261,6 +269,7 @@ impl Action {
         match self {
             Open | Full | More => true,
             Prev | Next => s.scrubber.can_step(self == Next),
+            Replay | Repeat => s.animated,
             Smaller | Larger => {
                 s.current_image.is_some()
                     && stepped_zoom(s.image_geometry.scale, self == Larger).is_some()
@@ -273,6 +282,14 @@ impl Action {
             Open => open_picture(ui, s),
             Prev => prev_image(s),
             Next => next_image(s),
+            Replay => {
+                s.replay_requested = true;
+                ui.ctx().request_repaint();
+            }
+            Repeat => {
+                s.toggle_animation_repeat();
+                ui.ctx().request_repaint();
+            }
             Fit => s.reset_image = true,
             Smaller | Actual | Larger => {
                 let z = if self == Actual {
@@ -303,6 +320,7 @@ impl Action {
     fn group(self) -> u8 {
         match self {
             Open | Prev | Next => 0,
+            Replay | Repeat => 4,
             Fit | Smaller | Actual | Larger => 1,
             Edit | Info => 2,
             Full | More => 3,
@@ -310,21 +328,36 @@ impl Action {
     }
 }
 
+/// 控制列上有哪些按鈕：重播、重複只在動圖時出現
+fn row_actions(animated: bool) -> Vec<Action> {
+    ROW.into_iter()
+        .filter(|a| animated || !ANIM.contains(a))
+        .collect()
+}
+
 // 先量一次，再整組收合。極窄時保留「更多」，其餘操作也能從選單進入。
-fn layout_row(rect: Rect, measure: impl Fn(Action, &str) -> f32) -> Vec<(Action, Rect)> {
-    let widths = ROW.map(|a| {
-        let mut w = measure(a, a.label());
-        if a == Actual {
-            w = w.max(measure(a, "<0.01%"));
-        }
-        (w.ceil() + 12.).max(32.)
-    });
-    let mut items: Vec<_> = ROW.into_iter().zip(widths).collect();
-    let mut row = Vec::with_capacity(ROW.len());
+fn layout_row(
+    rect: Rect,
+    animated: bool,
+    measure: impl Fn(Action, &str) -> f32,
+) -> Vec<(Action, Rect)> {
+    let actions = row_actions(animated);
+    let mut items: Vec<_> = actions
+        .iter()
+        .map(|&a| {
+            let mut w = measure(a, a.label());
+            if a == Actual {
+                w = w.max(measure(a, "<0.01%"));
+            }
+            (a, (w.ceil() + 12.).max(32.))
+        })
+        .collect();
+    let mut row = Vec::with_capacity(actions.len());
     for removed in [
         &[][..],
         &[Info],
         &[Smaller, Larger],
+        &ANIM,
         &[Fit],
         &[Edit],
         &[Actual],
@@ -368,7 +401,7 @@ impl ZoomLabel {
 }
 
 pub(super) fn controls(ui: &mut Ui, rect: Rect, s: &mut OculanteState, dark: bool) -> Option<ZoomLabel> {
-    let row = layout_row(rect, |a, t| {
+    let row = layout_row(rect, s.animated, |a, t| {
         ui.painter()
             .layout_no_wrap(t.into(), a.font(), WHITE)
             .size()
@@ -387,7 +420,8 @@ pub(super) fn controls(ui: &mut Ui, rect: Rect, s: &mut OculanteState, dark: boo
             },
         );
         let selected = (a == Edit && s.persistent_settings.edit_enabled)
-            || (a == Info && s.persistent_settings.info_enabled);
+            || (a == Info && s.persistent_settings.info_enabled)
+            || (a == Repeat && s.animation_repeats());
         let mut color = TEXT.in_theme(dark);
         if selected {
             let (bg, fg) = selected_colors(accent_color(ui.ctx()), dark);
@@ -418,6 +452,13 @@ pub(super) fn controls(ui: &mut Ui, rect: Rect, s: &mut OculanteState, dark: boo
         if a == Full && ui.ctx().input(|i| i.viewport().fullscreen == Some(true)) {
             desc = "離開全螢幕（Esc）";
         }
+        if a == Repeat {
+            desc = if selected {
+                "重複播放：開（播完從頭再播）"
+            } else {
+                "重複播放：關（播完停在最後一格）"
+            };
+        }
         response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, desc));
         let response = if let Some(key) = key {
             tooltip(
@@ -446,6 +487,20 @@ fn menu_actions(ui: &mut Ui, state: &mut OculanteState, actions: &[Action], row:
             || (state.current_image.is_none() && !a.enabled(state))
             || (a == Info && state.persistent_settings.zen_mode)
         {
+            continue;
+        }
+        if a == Repeat {
+            let mut on = state.animation_repeats();
+            if ui
+                .checkbox(&mut on, "重複播放")
+                .on_hover_text(format!(
+                    "播完從頭再播（{}）",
+                    lookup(&state.persistent_settings.shortcuts, &RepeatAnimation)
+                ))
+                .changed()
+            {
+                a.run(ui, state);
+            }
             continue;
         }
         let (mut title, key) = a.description();
@@ -480,7 +535,9 @@ pub(super) fn more_menu(response: &Response, state: &mut OculanteState, row: &[(
         let height = (room - ui.spacing().menu_margin.sum().y - 4.).max(32.);
         // 最多 17 個常駐項目加上收起的按鈕，另留分隔線和子選單的高度。
         let rows = if state.current_image.is_some() {
-            17 + ROW.len().saturating_sub(row.len().max(1))
+            17 + row_actions(state.animated)
+                .len()
+                .saturating_sub(row.len().max(1))
         } else {
             15
         };
@@ -500,6 +557,9 @@ pub(super) fn more_menu(response: &Response, state: &mut OculanteState, row: &[(
                     sort_menu(ui, state);
                 }
                 menu_actions(ui, state, &FILES, row);
+                if state.animated {
+                    menu_actions(ui, state, &ANIM, row);
+                }
                 ui.separator();
                 menu_actions(ui, state, &VIEW, row);
                 menu_actions(ui, state, &WINDOW, row);
@@ -706,13 +766,16 @@ pub(super) fn recent_button(ui: &mut Ui, state: &mut OculanteState) {
 fn measured_controls_never_overlap_or_lose_actions() {
     let ctx = Context::default();
     let mut output = ctx.run_ui(RawInput::default(), |ui| {
-        for width in [320.0_f32, 480., 720., 1024., 1920.] {
+        for (width, animated) in [320.0_f32, 480., 720., 1024., 1920.]
+            .into_iter()
+            .flat_map(|w| [(w, false), (w, true)])
+        {
             for scale in [1., 1.25, 1.5, 2.] {
                 let rect = Rect::from_min_size(
                     Pos2::ZERO,
                     vec2((width / scale - 24.0_f32).min(860.) - 20., 32.),
                 );
-                let row = layout_row(rect, |a, t| {
+                let row = layout_row(rect, animated, |a, t| {
                     ui.painter()
                         .layout_no_wrap(t.into(), a.font(), WHITE)
                         .size()
@@ -731,10 +794,15 @@ fn measured_controls_never_overlap_or_lose_actions() {
                 if width / scale >= 320. {
                     assert!([Open, Prev, Next, Full].into_iter().all(visible));
                 }
-                for action in ROW {
+                // 靜態圖不顯示重播、重複
+                if !animated {
+                    assert!(!visible(Replay) && !visible(Repeat));
+                }
+                assert_eq!(visible(Replay), visible(Repeat));
+                for action in row_actions(animated) {
                     assert!(
                         visible(action)
-                            || [&FILES[..], &VIEW, &EDIT, &WINDOW]
+                            || [&FILES[..], &VIEW, &EDIT, &WINDOW, &ANIM]
                                 .iter()
                                 .any(|group| group.contains(&action)),
                         "{action:?} missing at {width} / {scale}"
@@ -742,7 +810,7 @@ fn measured_controls_never_overlap_or_lose_actions() {
                 }
                 assert_eq!(visible(Smaller), visible(Larger));
                 if visible(Info) {
-                    assert_eq!(row.len(), ROW.len());
+                    assert_eq!(row.len(), row_actions(animated).len());
                 }
             }
         }
