@@ -616,6 +616,9 @@ impl OculanteApp {
             ));
         }
 
+        // 查新版在背景跑，不擋開圖
+        self.state.start_update_check(ctx, false);
+
         self.first_frame = false;
     }
 
@@ -975,6 +978,8 @@ impl eframe::App for OculanteApp {
                 open_paths(&mut self.state, files);
             }
         }
+
+        self.state.poll_update_check();
 
         // File names piped in at startup arrive from a background thread
         if let Some(receiver) = &self.state.piped_paths {

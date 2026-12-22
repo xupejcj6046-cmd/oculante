@@ -127,6 +127,14 @@ pub struct OculanteState {
     pub network_mode: bool,
     /// File names piped in at startup, they arrive from a background thread
     pub piped_paths: Option<std::sync::mpsc::Receiver<Vec<std::path::PathBuf>>>,
+    /// 背景查新版，查完就清掉
+    pub update_check: Option<Receiver<crate::update_check::Outcome>>,
+    /// 這次查詢是使用者按「現在檢查」的，查完要說結果
+    pub update_check_manual: bool,
+    /// 上次查新版的時間和結果（存在 update_check.json）
+    pub update_stamp: crate::update_check::Stamp,
+    /// 關掉查新版時通知還在等的背景查詢不要送出
+    pub update_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Where the image was while fullscreen is switched on or off, and when that
     /// last changed, see `follow_fullscreen`
     pub fullscreen_origin: Option<(FullscreenAnchor, std::time::Instant)>,
@@ -140,6 +148,82 @@ pub struct OculanteState {
 }
 
 impl OculanteState {
+    /// 開啟時查新版：有開設定、離上次超過一天才查。`manual` 是按了「現在檢查」，不管間隔
+    pub fn start_update_check(&mut self, ctx: &egui::Context, manual: bool) {
+        use crate::update_check::{due, load_stamp, save_stamp, spawn, stamp_path};
+        if self.update_check.is_some() {
+            return;
+        }
+        // 別的視窗可能剛查過，從檔案重讀
+        let path = stamp_path();
+        self.update_stamp = load_stamp(path.as_deref());
+        let now = crate::update_check::unix_now();
+        let last = self.update_stamp.last_check;
+        if manual || due(self.persistent_settings.check_updates, now, last) {
+            // 先佔住幾分鐘：別的視窗不會同時查；沒查完就關掉的話，過一下下次開會再查
+            self.update_stamp.last_check = crate::update_check::reserve(now);
+            save_stamp(path.as_deref(), &self.update_stamp);
+            self.update_check_manual = manual;
+            self.update_cancel = Default::default();
+            self.update_check = Some(spawn(ctx.clone(), !manual, self.update_cancel.clone()));
+        }
+    }
+
+    /// 背景查完了就記下最新的 tag。查不到就沿用上次的結果
+    pub fn poll_update_check(&mut self) {
+        use crate::update_check::Outcome;
+        let Some(rx) = &self.update_check else {
+            return;
+        };
+        let outcome = match rx.try_recv() {
+            Ok(outcome) => outcome,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => Outcome::Failed("查詢中斷".into()),
+        };
+        self.update_check = None;
+        let manual = std::mem::take(&mut self.update_check_manual);
+        match outcome {
+            Outcome::Cancelled => {}
+            Outcome::Checked(release) => {
+                use crate::update_check::{load_stamp, save_stamp, stamp_path, unix_now};
+                let path = stamp_path();
+                let mut stamp = load_stamp(path.as_deref());
+                stamp.last_check = stamp.last_check.max(unix_now());
+                stamp.latest_tag = release.map(|r| r.tag);
+                save_stamp(path.as_deref(), &stamp);
+                self.update_stamp = stamp;
+                if manual {
+                    // 手動查不看「開啟時查」的開關，照查到的結果說
+                    match crate::update_check::newer_tag(self.update_stamp.latest_tag.as_deref()) {
+                        Some(r) => self.send_message_info(&format!("有新版 {}", r.version.label())),
+                        None => self.send_message_info("已經是最新版"),
+                    }
+                }
+            }
+            Outcome::Failed(e) => {
+                // 查不到也算查過，一天後再試
+                use crate::update_check::{load_stamp, save_stamp, stamp_path, unix_now};
+                let path = stamp_path();
+                let mut stamp = load_stamp(path.as_deref());
+                stamp.last_check = stamp.last_check.max(unix_now());
+                save_stamp(path.as_deref(), &stamp);
+                self.update_stamp = stamp;
+                log::info!("查新版沒成功：{e}");
+                if manual {
+                    self.send_message_err(&format!("查不到新版：{e}"));
+                }
+            }
+        }
+    }
+
+    /// GitHub 上有比這一版新的版本就回傳它。關掉查新版就不提示
+    pub fn available_update(&self) -> Option<crate::update_check::Release> {
+        if !self.persistent_settings.check_updates {
+            return None;
+        }
+        crate::update_check::newer_tag(self.update_stamp.latest_tag.as_deref())
+    }
+
     /// 動圖播完會不會從頭再播。沒切過就照檔案寫的
     pub fn animation_repeats(&self) -> bool {
         self.persistent_settings
@@ -304,6 +388,12 @@ impl Default for OculanteState {
             always_on_top: Default::default(),
             network_mode: Default::default(),
             piped_paths: None,
+            update_check: None,
+            update_check_manual: false,
+            update_cancel: Default::default(),
+            update_stamp: crate::update_check::load_stamp(
+                crate::update_check::stamp_path().as_deref(),
+            ),
             window_size: Default::default(),
             fullscreen_origin: Default::default(),
             scrubber: Default::default(),

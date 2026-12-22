@@ -37,6 +37,7 @@ pub(crate) mod sequence;
 pub(crate) mod thumbnails;
 pub(crate) mod toasts;
 pub(crate) mod tone;
+pub(crate) mod update_check;
 pub(crate) mod ui;
 pub mod window_config;
 #[cfg(windows)]

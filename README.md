@@ -23,7 +23,11 @@
 - **設定整理**：只留常用的看圖、外觀、原圖備份和圖片關聯。
 - **Windows 圖片關聯**：「更多 → 偏好設定 → Windows 圖片關聯」可以把 16 種圖片格式登記到「開啟檔案方式」，再由你在 Windows 選預設程式；「重設關聯」只移除這裡新增的登記。
 - **圖打不開時講清楚**：畫面會寫「這張圖打不開」，不會停在上一張；已經刪掉的檔案會從「最近開啟」移除。
-- **視窗**：開程式或換螢幕時，視窗不會跑出螢幕外；設定裡可選「開啟時最大化」；全螢幕按 Esc 就能離開。
+- **視窗**：開程式時視窗先出現，開在滑鼠所在螢幕的正中間（zhtw.6）；開程式或換螢幕時，視窗不會跑出螢幕外；設定裡可選「開啟時最大化」；全螢幕按 Esc 就能離開。
+- **動圖重播、重複**（zhtw.6）：開動圖時控制列多「重播」和「重複」兩個按鈕（Shift+Home 重播、Shift+L 切換重複）；沒切過就照檔案本身的播放次數。
+- **有新版提示**（zhtw.6）：開程式後在背景查這個倉庫的 Releases（每天最多一次、最多等 5 秒，不拖慢開圖），有新版時「更多」右上角出現小點，選單第一項「有新版 x.y.z」點了開下載頁。只提示，不會自動下載或安裝；「偏好設定 → 新版」可以關掉，也可以按「現在檢查」。
+
+**隱私**：除了上面的查新版，這個版本不會自己連網。查新版只連 GitHub（`api.github.com`，問這個倉庫的 Release 清單），不送出任何圖片、檔名或設定；GitHub 會看到一般連線都有的 IP 位址。
 
 每項修改的原因和放棄的做法寫在 [決策紀錄.md](決策紀錄.md)。
 
@@ -269,8 +273,10 @@ UI Design:
 ## Privacy pledge
 
 Oculante does in no way collect or send anonymous or non-anonynmous user data or statistics. Oculante is and will remain free and open-source. There will never be ads.
-There is only one instance where oculante interacts with the network, and it never happens without being triggered by the user:
+Apart from the update check of this fork (see the note below), there is only one instance where oculante interacts with the network, and it never happens without being triggered by the user:
 - Listening for incoming images on a custom port (must be set on command line)
+
+（繁中改良版另外會在開啟時查新版：每天最多一次連 GitHub 問這個倉庫的 Release 清單，可在偏好設定關掉，見上方「隱私」。This fork also checks GitHub for a newer release of this fork at most once a day; it can be turned off in the settings.）
 
 Links in the app, like the one to the project page, open in your browser when you click them.
 

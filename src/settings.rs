@@ -98,6 +98,8 @@ pub struct PersistentSettings {
     pub experimental_features: bool,
     /// Tunables for decoders, such as max memory usage
     pub decoders: DecoderSettings,
+    /// 開啟時查 GitHub 有沒有新版（每天最多一次）
+    pub check_updates: bool,
 }
 
 impl Default for PersistentSettings {
@@ -146,6 +148,7 @@ impl Default for PersistentSettings {
             min_window_size: (100, 100),
             experimental_features: false,
             decoders: Default::default(),
+            check_updates: true,
         }
     }
 }

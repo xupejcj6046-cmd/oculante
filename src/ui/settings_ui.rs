@@ -56,6 +56,8 @@ pub fn settings_ui(ctx: &Context, state: &mut OculanteState) {
                 ui.separator();
                 #[cfg(windows)]
                 crate::windows_associations::settings(ui);
+                update_ui(ui, state);
+                ui.separator();
                 ui.strong("常用操作");
                 let keys = &state.persistent_settings.shortcuts;
                 use crate::shortcuts::InputEvent::{NextImage, PreviousImage};
@@ -66,6 +68,41 @@ pub fn settings_ui(ctx: &Context, state: &mut OculanteState) {
             });
         });
     state.settings_enabled = open;
+}
+
+/// 查新版：開關、目前版本、查到的新版
+fn update_ui(ui: &mut Ui, state: &mut OculanteState) {
+    ui.heading("新版");
+    if ui
+        .checkbox(
+            &mut state.persistent_settings.check_updates,
+            "開啟時查有沒有新版（每天最多一次，會連 GitHub）",
+        )
+        .changed()
+        && !state.persistent_settings.check_updates
+    {
+        // 開程式後還在等的那次就不送了
+        state
+            .update_cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    ui.label(format!("目前版本 {}", crate::update_check::current().label()));
+    if let Some(release) = state.available_update() {
+        ui.horizontal(|ui| {
+            ui.label(format!("有新版 {}", release.version.label()));
+            if ui.link("開啟下載頁").clicked() {
+                super::top_bar::open_release_page(release.url());
+            }
+        });
+    }
+    let checking = state.update_check.is_some();
+    let enabled = state.persistent_settings.check_updates && !checking;
+    if ui
+        .add_enabled(enabled, Button::new(if checking { "查詢中…" } else { "現在檢查" }))
+        .clicked()
+    {
+        state.start_update_check(ui.ctx(), true);
+    }
 }
 
 /// 原圖備份占多少空間、開資料夾、全部清掉（按兩次才清）

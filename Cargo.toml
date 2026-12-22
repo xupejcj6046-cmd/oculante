@@ -108,6 +108,8 @@ rfd = { version = "0.17", optional = true }
 rgb = "0.8"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
+# 比對新版的版本號，原本就跟著其他套件編進來
+semver = "1.0"
 strum = { version = "0.28", features = ["derive"] }
 thiserror = "2.0"
 img-parts = "0.4"                                                                                                        # for exif saving
@@ -256,5 +258,5 @@ harness = false
 avif-parse = { git = "https://github.com/woelper/avif-parse", rev = "616d71b0597707e658d382f76bbf93961d4c411e" }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Registry", "Win32_UI_Shell"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Registry", "Win32_UI_Shell", "Win32_Networking_WinHttp"] }
 libwebp-sys2 = { version = "0.1.11", features = ["static"] }

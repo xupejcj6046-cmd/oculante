@@ -445,7 +445,19 @@ pub(super) fn controls(ui: &mut Ui, rect: Rect, s: &mut OculanteState, dark: boo
         } else {
             painter.text(r.center(), Align2::CENTER_CENTER, a.label(), a.font(), color);
         }
+        let update = a == More && s.available_update().is_some();
+        if update {
+            // 有新版時「更多」右上角加個小點，選單第一項就是新版
+            ui.painter().with_clip_rect(r).circle_filled(
+                r.right_top() + vec2(-5., 5.),
+                2.5,
+                accent_color(ui.ctx()),
+            );
+        }
         let (mut desc, key) = a.description();
+        if update {
+            desc = "更多操作與偏好設定（有新版）";
+        }
         if a == Edit && selected {
             desc = "收合編輯面板";
         }
@@ -526,6 +538,13 @@ fn menu_actions(ui: &mut Ui, state: &mut OculanteState, actions: &[Action], row:
     }
 }
 
+/// 用瀏覽器開 Release 頁，不卡畫面
+pub(super) fn open_release_page(url: String) {
+    std::thread::spawn(move || {
+        _ = open::that(url);
+    });
+}
+
 pub(super) fn more_menu(response: &Response, state: &mut OculanteState, row: &[(Action, Rect)]) {
     let ctx = response.ctx.clone();
     let width = (ctx.content_rect().width() - 24.).clamp(72., 226.);
@@ -534,13 +553,14 @@ pub(super) fn more_menu(response: &Response, state: &mut OculanteState, row: &[(
         let room = (response.rect.top() - screen.top()).max(screen.bottom() - response.rect.bottom());
         let height = (room - ui.spacing().menu_margin.sum().y - 4.).max(32.);
         // 最多 17 個常駐項目加上收起的按鈕，另留分隔線和子選單的高度。
+        let update = state.available_update();
         let rows = if state.current_image.is_some() {
             17 + row_actions(state.animated)
                 .len()
                 .saturating_sub(row.len().max(1))
         } else {
             15
-        };
+        } + usize::from(update.is_some());
         // 彈出選單預設最高 400，不放寬的話視窗再高也要捲動。
         ui.set_max_height(height);
         ui.spacing_mut().item_spacing.y = 1.;
@@ -550,6 +570,17 @@ pub(super) fn more_menu(response: &Response, state: &mut OculanteState, row: &[(
             .max_height(height)
             .show(ui, |ui| {
                 ui.set_min_width(width - 16.);
+                if let Some(release) = &update {
+                    if ui
+                        .button(format!("有新版 {}", release.version.label()))
+                        .on_hover_text("開啟 GitHub 的下載頁，不會自動安裝")
+                        .clicked()
+                    {
+                        open_release_page(release.url());
+                        ui.close();
+                    }
+                    ui.separator();
+                }
                 recent_button(ui, state);
                 // 最近開啟的圖示按鈕會加高內距，別讓它影響其餘項目。
                 ui.spacing_mut().button_padding.y = 1.;
