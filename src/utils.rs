@@ -1482,6 +1482,10 @@ pub fn prev_image(state: &mut OculanteState) {
     }
 }
 
+/// 顯示給人看的程式名稱（視窗標題、Windows「開啟檔案」清單）。
+/// 設定資料夾、Release 倉庫都還叫 oculante，不跟著改。
+pub const APP_NAME: &str = "阿梓看圖";
+
 // Oculante's version, in release builds it shows as a version number, in debug builds it shows dev hash
 pub fn app_version() -> String {
     if cfg!(debug_assertions) {
@@ -1507,7 +1511,7 @@ pub fn set_title(ctx: &egui::Context, state: &mut OculanteState) {
     let mut title_string = state
         .persistent_settings
         .title_format
-        .replacen("{APP}", env!("CARGO_PKG_NAME"), 10)
+        .replacen("{APP}", APP_NAME, 10)
         .replacen("{VERSION}", &app_version(), 10)
         .replacen("{FULLPATH}", &format!("{}", p.display()), 10)
         .replacen(

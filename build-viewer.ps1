@@ -17,7 +17,9 @@ try {
     }
     cargo build --locked --release --bin oculante
     if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
-    Get-Item -LiteralPath (Join-Path $target 'release\oculante.exe')
+    # Release file name is AzuViewer.exe; the cargo binary stays oculante for CI and the installer
+    Copy-Item -LiteralPath (Join-Path $target 'release\oculante.exe') -Destination (Join-Path $target 'release\AzuViewer.exe') -Force
+    Get-Item -LiteralPath (Join-Path $target 'release\AzuViewer.exe')
 } finally {
     foreach ($key in $original.Keys) {
         [Environment]::SetEnvironmentVariable($key, $original[$key], 'Process')

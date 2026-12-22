@@ -86,7 +86,12 @@ fn update_ui(ui: &mut Ui, state: &mut OculanteState) {
             .update_cancel
             .store(true, std::sync::atomic::Ordering::Relaxed);
     }
-    ui.label(format!("目前版本 {}", crate::update_check::current().label()));
+    ui.label(format!(
+        "{} {}",
+        crate::utils::APP_NAME,
+        crate::update_check::current().label()
+    ));
+    ui.label("從 Oculante 改來（MIT 授權，原作者 Johann Woelper）");
     if let Some(release) = state.available_update() {
         ui.horizontal(|ui| {
             ui.label(format!("有新版 {}", release.version.label()));

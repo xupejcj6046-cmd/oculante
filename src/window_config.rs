@@ -24,7 +24,7 @@ pub fn has_decorations() -> bool {
 impl Default for WindowSettings {
     fn default() -> Self {
         Self {
-            title: format!("Oculante | {}", crate::utils::app_version()),
+            title: format!("{} | {}", crate::utils::APP_NAME, crate::utils::app_version()),
             width: 1026,
             height: 600,
             vsync: true,

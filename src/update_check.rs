@@ -8,7 +8,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
 /// 這一版的編號，tag 是 `v{Cargo 版本}-zhtw.{FORK_BUILD}`。發新版時要跟著改。
-pub const FORK_BUILD: u32 = 6;
+pub const FORK_BUILD: u32 = 7;
 /// 只查自己的公開分支，不查原作者的倉庫
 pub const RELEASES_API: &str =
     "https://api.github.com/repos/xupejcj6046-cmd/oculante/releases?per_page=100";
@@ -607,6 +607,14 @@ mod tests {
         use std::net::TcpListener;
         use std::time::{Duration, Instant};
 
+        /// 這組測試會開、關本機的埠。平行跑時，「關掉的埠」可能剛好被另一項的假伺服器拿去，
+        /// 兩邊互相干擾，所以一次只跑一項。
+        static PORTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+        fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+            PORTS.lock().unwrap_or_else(|e| e.into_inner())
+        }
+
         /// 本機的假伺服器，收到請求就回 `reply`，回傳網址和收到的請求
         fn serve(reply: &'static str) -> (String, std::thread::JoinHandle<String>) {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -623,6 +631,7 @@ mod tests {
 
         #[test]
         fn reads_a_fake_github() {
+            let _ports = one_at_a_time();
             let (url, server) = serve(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 34\r\nConnection: close\r\n\r\n[{\"tag_name\":\"v9.0.0-zhtw.1\"}]    ",
             );
@@ -636,6 +645,7 @@ mod tests {
 
         #[test]
         fn http_errors_are_failures() {
+            let _ports = one_at_a_time();
             let (url, server) = serve(
                 "HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
             );
@@ -646,12 +656,14 @@ mod tests {
 
         #[test]
         fn closed_port_is_a_failure() {
+            let _ports = one_at_a_time();
             let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
             assert!(fetch(&format!("http://127.0.0.1:{port}/"), Duration::from_secs(5)).is_err());
         }
 
         #[test]
         fn silent_server_times_out() {
+            let _ports = one_at_a_time();
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let url = format!("http://{}/", listener.local_addr().unwrap());
             let holder = std::thread::spawn(move || {
@@ -675,6 +687,7 @@ mod tests {
         #[test]
         #[ignore]
         fn live_github() {
+            let _ports = one_at_a_time();
             let outcome = super::super::run_check(
                 || fetch(super::super::RELEASES_API, super::super::TIMEOUT),
                 super::super::TIMEOUT,
@@ -685,6 +698,7 @@ mod tests {
 
         #[test]
         fn winhttp_reports_its_own_timeout() {
+            let _ports = one_at_a_time();
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let url = format!("http://{}/", listener.local_addr().unwrap());
             let holder = std::thread::spawn(move || {

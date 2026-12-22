@@ -71,14 +71,14 @@ fn layout(exe: &str) -> Result<Plan> {
     };
     put(ROOT, "ViewerPath", exe);
     put(APPS, ID, &capabilities);
-    put(&capabilities, "ApplicationName", "Oculante 看圖");
+    put(&capabilities, "ApplicationName", crate::utils::APP_NAME);
     put(
         &capabilities,
         "ApplicationDescription",
         "快速瀏覽、裁切與編輯圖片",
     );
     put(&capabilities, "ApplicationIcon", &icon);
-    put(&prog, "", "Oculante 圖片");
+    put(&prog, "", "阿梓看圖 圖片");
     put(&format!(r"{prog}\DefaultIcon"), "", &icon);
     put(
         &format!(r"{prog}\shell\open\command"),

@@ -1031,7 +1031,7 @@ impl eframe::App for OculanteApp {
         if std::mem::take(&mut self.state.close_requested) {
             self.animation = None;
             if self.state.current_path.is_none() && self.state.current_image.is_none() {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("Oculante | {}", app_version())));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{} | {}", crate::utils::APP_NAME, app_version())));
             }
         }
 
