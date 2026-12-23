@@ -1558,7 +1558,7 @@ pub fn toggle_zen_mode(state: &mut OculanteState, ctx: &egui::Context) {
     state.persistent_settings.zen_mode = !state.persistent_settings.zen_mode;
     if state.persistent_settings.zen_mode && state.persistent_settings.show_zen_mode_notification {
         _ = state.message_channel.0.send(Message::Info(format!(
-            "已開專注模式，按「{}」可以切換",
+            "已開禪模式，按「{}」可以切換",
             lookup(&state.persistent_settings.shortcuts, &InputEvent::ZenMode)
         )));
     }

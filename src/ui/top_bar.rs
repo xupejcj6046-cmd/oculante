@@ -203,12 +203,14 @@ pub(super) enum Action {
     Edit,
     Info,
     Full,
+    /// 釘選控制列：釘住就一直顯示，不自動淡出
+    Pin,
     More,
 }
 use self::Action::*;
 
-const ROW: [Action; 13] = [
-    Open, Prev, Next, Replay, Repeat, Fit, Smaller, Actual, Larger, Edit, Info, Full, More,
+const ROW: [Action; 14] = [
+    Open, Prev, Next, Replay, Repeat, Fit, Smaller, Actual, Larger, Edit, Info, Full, Pin, More,
 ];
 /// 只有動圖才有的按鈕
 const ANIM: [Action; 2] = [Replay, Repeat];
@@ -216,6 +218,8 @@ const FILES: [Action; 3] = [Open, Prev, Next];
 const WINDOW: [Action; 1] = [Full];
 const VIEW: [Action; 5] = [Fit, Smaller, Actual, Larger, Info];
 const EDIT: [Action; 1] = [Edit];
+/// 收起來時，「更多」選單裡有「釘選控制列」可以勾
+const PIN: [Action; 1] = [Pin];
 
 pub(super) fn percent(scale: f32) -> String {
     let pct = scale * 100.;
@@ -245,6 +249,8 @@ impl Action {
             Edit => "編輯",
             Info => INFO,
             Full => ARROWS_OUT_SIMPLE,
+            // 圖釘是畫出來的，這個字只用來量寬度
+            Pin => "釘",
             More => "更多",
         }
     }
@@ -262,12 +268,13 @@ impl Action {
             Edit => ("編輯圖片", Some(EditMode)),
             Info => ("圖片資訊", Some(InfoMode)),
             Full => ("切換全螢幕", Some(Fullscreen)),
+            Pin => ("釘選控制列", None),
             More => ("更多操作與偏好設定", None),
         }
     }
     fn enabled(self, s: &OculanteState) -> bool {
         match self {
-            Open | Full | More => true,
+            Open | Full | Pin | More => true,
             Prev | Next => s.scrubber.can_step(self == Next),
             Replay | Repeat => s.animated,
             Smaller | Larger => {
@@ -305,6 +312,7 @@ impl Action {
             Edit => s.persistent_settings.edit_enabled ^= true,
             Info => s.persistent_settings.info_enabled ^= true,
             Full => toggle_fullscreen(ui.ctx(), s),
+            Pin => s.persistent_settings.pin_controls ^= true,
             More => unreachable!(),
         }
     }
@@ -323,7 +331,7 @@ impl Action {
             Replay | Repeat => 4,
             Fit | Smaller | Actual | Larger => 1,
             Edit | Info => 2,
-            Full | More => 3,
+            Full | Pin | More => 3,
         }
     }
 }
@@ -355,6 +363,7 @@ fn layout_row(
     let mut row = Vec::with_capacity(actions.len());
     for removed in [
         &[][..],
+        &[Pin],
         &[Info],
         &[Smaller, Larger],
         &ANIM,
@@ -421,7 +430,8 @@ pub(super) fn controls(ui: &mut Ui, rect: Rect, s: &mut OculanteState, dark: boo
         );
         let selected = (a == Edit && s.persistent_settings.edit_enabled)
             || (a == Info && s.persistent_settings.info_enabled)
-            || (a == Repeat && s.animation_repeats());
+            || (a == Repeat && s.animation_repeats())
+            || (a == Pin && s.persistent_settings.pin_controls);
         let mut color = TEXT.in_theme(dark);
         if selected {
             let (bg, fg) = selected_colors(accent_color(ui.ctx()), dark);
@@ -442,6 +452,8 @@ pub(super) fn controls(ui: &mut Ui, rect: Rect, s: &mut OculanteState, dark: boo
         let painter = ui.painter().with_clip_rect(r.intersect(ui.clip_rect()));
         if a == Actual {
             zoom = Some(ZoomLabel(painter, r.center(), color));
+        } else if a == Pin {
+            paint_pin(&painter, r.center(), color, selected);
         } else {
             painter.text(r.center(), Align2::CENTER_CENTER, a.label(), a.font(), color);
         }
@@ -463,6 +475,9 @@ pub(super) fn controls(ui: &mut Ui, rect: Rect, s: &mut OculanteState, dark: boo
         }
         if a == Full && ui.ctx().input(|i| i.viewport().fullscreen == Some(true)) {
             desc = "離開全螢幕（Esc）";
+        }
+        if a == Pin && selected {
+            desc = "取消釘選（控制列會自動淡出）";
         }
         if a == Repeat {
             desc = if selected {
@@ -491,6 +506,20 @@ pub(super) fn controls(ui: &mut Ui, rect: Rect, s: &mut OculanteState, dark: boo
         }
     }
     zoom
+}
+
+/// 圖釘圖示：釘住時實心，沒釘時空心
+fn paint_pin(painter: &Painter, center: Pos2, color: Color32, pinned: bool) {
+    let p = |x: f32, y: f32| center + vec2(x, y);
+    let stroke = Stroke::new(1.5, color);
+    let body = vec![p(-3.5, -7.), p(3.5, -7.), p(3.5, -5.5), p(4.5, 1.), p(-4.5, 1.), p(-3.5, -5.5)];
+    if pinned {
+        painter.add(Shape::convex_polygon(body, color, Stroke::NONE));
+    } else {
+        painter.add(Shape::closed_line(body, stroke));
+    }
+    painter.line_segment([p(-6., 1.), p(6., 1.)], stroke);
+    painter.line_segment([p(0., 1.), p(0., 8.)], stroke);
 }
 
 fn menu_actions(ui: &mut Ui, state: &mut OculanteState, actions: &[Action], row: &[(Action, Rect)]) {
@@ -610,8 +639,9 @@ pub(super) fn more_menu(response: &Response, state: &mut OculanteState, row: &[(
                 ui.checkbox(&mut state.persistent_settings.show_scrub_bar, "圖片位置列");
                 ui.checkbox(
                     &mut state.persistent_settings.pin_controls,
-                    "固定顯示控制列",
-                );
+                    "釘選控制列",
+                )
+                .on_hover_text("控制列一直顯示，不自動淡出");
                 if ui
                     .button(if state.persistent_settings.zen_mode {
                         "離開禪模式"
@@ -793,6 +823,32 @@ pub(super) fn recent_button(ui: &mut Ui, state: &mut OculanteState) {
     });
 }
 
+/// 圖釘按鈕：按一下釘住、再按一下取消，預設不釘
+#[test]
+fn the_pin_button_toggles_pinned_controls() {
+    let ctx = Context::default();
+    let mut s = OculanteState::default();
+    s.persistent_settings = Default::default();
+    assert!(!s.persistent_settings.pin_controls);
+    let mut output = ctx.run_ui(RawInput::default(), |ui| {
+        assert!(Pin.enabled(&s));
+        Pin.run(ui, &mut s);
+        assert!(s.persistent_settings.pin_controls);
+        Pin.run(ui, &mut s);
+        assert!(!s.persistent_settings.pin_controls);
+    });
+    output.textures_delta.clear();
+    // 寬的控制列上看得到圖釘
+    let mut output = ctx.run_ui(RawInput::default(), |ui| {
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(836., 32.));
+        let row = layout_row(rect, false, |a, t| {
+            ui.painter().layout_no_wrap(t.into(), a.font(), WHITE).size().x
+        });
+        assert!(row.iter().any(|(a, _)| *a == Pin));
+    });
+    output.textures_delta.clear();
+}
+
 #[test]
 fn measured_controls_never_overlap_or_lose_actions() {
     let ctx = Context::default();
@@ -833,14 +889,15 @@ fn measured_controls_never_overlap_or_lose_actions() {
                 for action in row_actions(animated) {
                     assert!(
                         visible(action)
-                            || [&FILES[..], &VIEW, &EDIT, &WINDOW, &ANIM]
+                            || [&FILES[..], &VIEW, &EDIT, &WINDOW, &ANIM, &PIN]
                                 .iter()
                                 .any(|group| group.contains(&action)),
                         "{action:?} missing at {width} / {scale}"
                     );
                 }
                 assert_eq!(visible(Smaller), visible(Larger));
-                if visible(Info) {
+                // 圖釘最先收起來，它還在就表示全部都在
+                if visible(Pin) {
                     assert_eq!(row.len(), row_actions(animated).len());
                 }
             }

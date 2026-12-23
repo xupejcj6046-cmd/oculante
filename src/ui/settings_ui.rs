@@ -25,6 +25,7 @@ pub fn settings_ui(ctx: &Context, state: &mut OculanteState) {
                 ui.checkbox(&mut p.keep_view, "換圖時保留目前倍率");
                 ui.checkbox(&mut p.show_checker_background, "透明部分顯示棋盤格");
                 ui.checkbox(&mut p.start_maximized, "開啟時最大化");
+                ui.checkbox(&mut p.pin_controls, "釘選控制列（一直顯示，不自動淡出）");
                 ui.separator();
                 ui.heading("外觀");
                 let old = p.theme.clone();

@@ -6,8 +6,10 @@ use crate::{appstate::OculanteState, shortcuts::InputEvent, utils::next_image};
 use egui::*;
 use std::time::Duration;
 
-const IDLE: u64 = 1600;
+/// 滑鼠停在圖上不動，多久後淡出（跟 MPV 差不多）
+const IDLE: u64 = 1000;
 const FIRST: u64 = 2200;
+/// 淡出動畫的長度
 const FADE: u64 = 180;
 const HINT: u64 = 1200;
 
@@ -19,6 +21,8 @@ struct Input {
     gesture: bool,
     modal: bool,
     pinned: bool,
+    /// 滑鼠這一幀離開了視窗或圖片區：不等，馬上淡出
+    left: bool,
 }
 
 #[derive(Default)]
@@ -47,6 +51,9 @@ impl Timer {
         }
         if std::mem::take(&mut self.held) || input.moved {
             self.until = self.until.max(now + IDLE);
+        }
+        if input.left {
+            self.until = self.until.min(now);
         }
         if !self.first_seen && self.until == 0 {
             self.alpha = 0.;
@@ -78,6 +85,8 @@ pub(crate) struct Overlay {
     load: Option<usize>,
     shown: Option<(std::path::PathBuf, usize)>,
     canvas_press: bool,
+    /// 上一幀滑鼠在視窗的圖片區或控制列上
+    inside: bool,
 }
 
 fn now_ms(ctx: &Context) -> u64 {
@@ -253,6 +262,9 @@ impl Overlay {
             )
         });
         let hovered = pointer.is_some_and(|p| over(ctx, s, canvas, p));
+        // 滑鼠移出視窗（latest_pos 變成 None）或移出圖片區，控制列馬上淡出
+        let inside = hovered || pointer.is_some_and(|p| canvas.contains(p));
+        let left = std::mem::replace(&mut self.inside, inside) && !inside;
         if pressed {
             self.canvas_press =
                 !hovered && !popup && !modal && pointer.is_some_and(|p| canvas.contains(p));
@@ -321,6 +333,7 @@ impl Overlay {
             gesture,
             modal,
             pinned: s.persistent_settings.pin_controls || s.current_image.is_none(),
+            left,
         };
         if let Some(delay) = self.timer.tick(now, input) {
             ctx.request_repaint_after(Duration::from_millis(delay));
@@ -601,11 +614,11 @@ mod tests {
                     ..idle
                 }
             ),
-            Some(1600)
+            Some(1000)
         );
         assert_eq!(t.alpha, 1.);
-        assert_eq!(t.tick(4179, idle), Some(1));
-        assert_eq!(t.tick(4180, idle), None);
+        assert_eq!(t.tick(3579, idle), Some(1));
+        assert_eq!(t.tick(3580, idle), None);
         assert_eq!(t.alpha, 0.);
         assert_eq!(t.tick(10000, idle), None);
     }
@@ -632,8 +645,37 @@ mod tests {
             assert_eq!(t.tick(3500, locked), None);
             assert_eq!(t.tick(9000, locked), None);
             assert_eq!(t.alpha, 1.);
-            assert_eq!(t.tick(9100, idle), Some(1600));
+            assert_eq!(t.tick(9100, idle), Some(1000));
         }
+    }
+
+    /// 滑鼠移出視窗或圖片區就馬上淡出，不等 1 秒；從控制列直接移出去也一樣
+    #[test]
+    fn leaving_fades_right_away() {
+        let idle = Input {
+            loaded: true,
+            ..Default::default()
+        };
+        let mut t = Timer::default();
+        t.tick(0, idle);
+        assert_eq!(t.tick(3000, Input { moved: true, ..idle }), Some(1000));
+        // 移出去的那一刻開始淡出，0.18 秒後完全看不到
+        assert_eq!(t.tick(3050, Input { left: true, ..idle }), Some(16));
+        t.tick(3140, idle);
+        assert_eq!(t.alpha, 0.5);
+        assert_eq!(t.tick(3230, idle), None);
+        assert_eq!(t.alpha, 0.);
+        // 停在控制列上不會消失，移出去就淡出
+        t.tick(4000, Input { hold: true, moved: true, ..idle });
+        assert_eq!(t.tick(9000, Input { hold: true, ..idle }), None);
+        assert_eq!(t.alpha, 1.);
+        t.tick(9010, Input { left: true, ..idle });
+        assert_eq!(t.tick(9190, idle), None);
+        assert_eq!(t.alpha, 0.);
+        // 釘住、開著對話框時，移出去也不收
+        let mut t = Timer::default();
+        t.tick(0, Input { pinned: true, left: true, ..idle });
+        assert_eq!(t.alpha, 1.);
     }
 
     #[test]
@@ -753,6 +795,27 @@ mod tests {
             vec![vec![Event::PointerMoved(over)], vec![Event::PointerGone]],
         );
         assert_eq!(later, 0.);
+        // 移出視窗後 0.2 秒內就看不到了
+        let (gone, _, _) = after(
+            &mut s,
+            vec![
+                vec![Event::PointerMoved(over)],
+                vec![Event::PointerGone],
+                vec![],
+                vec![],
+                vec![],
+                vec![],
+            ],
+        );
+        assert_eq!(gone, 0.);
+        // 停在圖上不動，大約 1 秒後淡出
+        let image = pos2(360., 120.);
+        let (shown, _, _) = after(&mut s, vec![vec![Event::PointerMoved(image)]]);
+        assert_eq!(shown, 1.);
+        let mut frames = vec![vec![Event::PointerMoved(image)]];
+        frames.extend(std::iter::repeat_n(vec![], 24));
+        let (after_a_second, _, _) = after(&mut s, frames);
+        assert_eq!(after_a_second, 0.);
     }
 
     #[test]
