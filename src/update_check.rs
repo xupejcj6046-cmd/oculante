@@ -92,7 +92,9 @@ pub fn newest_release(body: &str) -> Result<Option<Release>, String> {
     };
     let mut best: Option<Release> = None;
     for item in list {
-        if item.get("draft").and_then(|d| d.as_bool()).unwrap_or(false) {
+        // 跟 `releases/latest` 一樣只看正式版：草稿和預先發行版都不提示
+        let flag = |name: &str| item.get(name).and_then(|d| d.as_bool()).unwrap_or(false);
+        if flag("draft") || flag("prerelease") {
             continue;
         }
         let Some(tag) = item.get("tag_name").and_then(|t| t.as_str()) else {
@@ -155,6 +157,18 @@ pub fn lookup(
                 .map_err(|e| format!("{why}；改讀 Release 清單也失敗：{e}"))
         }
     }
+}
+
+/// 還沒過 `deadline` 才呼叫 `f`，給它剩下的時間；已經過了就不呼叫，直接算逾時
+pub fn before<T>(
+    deadline: std::time::Instant,
+    f: impl FnOnce(Duration) -> Result<T, String>,
+) -> Result<T, String> {
+    let left = deadline.saturating_duration_since(std::time::Instant::now());
+    if left.is_zero() {
+        return Err("逾時".into());
+    }
+    f(left)
 }
 
 /// 該不該查：有開設定、而且離上次超過一天（時鐘被調回去也重查）
@@ -271,8 +285,16 @@ pub fn spawn(
         let outcome = if cancel.load(std::sync::atomic::Ordering::Relaxed) {
             Outcome::Cancelled
         } else {
+            // 讀跳轉和改讀清單共用 TIMEOUT：讀跳轉用掉的時間，改讀清單就少等這麼久，
+            // 已經逾時就不再送出請求
+            let deadline = std::time::Instant::now() + TIMEOUT;
             run_lookup(
-                || lookup(|| head(LATEST_PAGE, TIMEOUT), || fetch(RELEASES_API, TIMEOUT)),
+                move || {
+                    lookup(
+                        || head(LATEST_PAGE, TIMEOUT),
+                        || before(deadline, |left| fetch(RELEASES_API, left)),
+                    )
+                },
                 TIMEOUT,
             )
         };
@@ -575,7 +597,7 @@ mod tests {
                 serde_json::json!({
                     "tag_name": t,
                     "draft": draft,
-                    "prerelease": true,
+                    "prerelease": false,
                     "html_url": "https://example.com/釣魚頁"
                 })
             })
@@ -636,6 +658,41 @@ mod tests {
             r.url(),
             "https://github.com/xupejcj6046-cmd/oculante/releases/tag/v1.0.0-rc.4-zhtw.7"
         );
+    }
+
+    /// 改讀清單時也跟 `releases/latest` 一樣，不提示預先發行版
+    #[test]
+    fn the_list_skips_prereleases() {
+        let body = serde_json::json!([
+            {"tag_name": "v1.0.0-rc.4-zhtw.9", "draft": false, "prerelease": true},
+            {"tag_name": "v1.0.0-rc.4-zhtw.8", "draft": false, "prerelease": false},
+            {"tag_name": "v1.0.0-rc.4-zhtw.10", "draft": true, "prerelease": false},
+            {"tag_name": "v1.0.0-rc.4-zhtw.7"},
+        ])
+        .to_string();
+        assert_eq!(newest_release(&body).unwrap().unwrap().tag, "v1.0.0-rc.4-zhtw.8");
+        let only_pre = r#"[{"tag_name":"v1.0.0-rc.4-zhtw.9","prerelease":true}]"#;
+        assert_eq!(newest_release(only_pre), Ok(None));
+    }
+
+    /// 讀跳轉把時間用完了，就不再改讀清單
+    #[test]
+    fn no_list_request_after_the_deadline() {
+        use std::time::Instant;
+        let past = Instant::now() - Duration::from_millis(1);
+        let r: Result<(), String> = before(past, |_| panic!("逾時了不該送出"));
+        assert_eq!(r, Err("逾時".into()));
+        let soon = Instant::now() + Duration::from_secs(2);
+        let left = before(soon, Ok).unwrap();
+        assert!(left > Duration::ZERO && left <= Duration::from_secs(2), "{left:?}");
+        let slow_head = || {
+            std::thread::sleep(Duration::from_millis(30));
+            Ok((503, None))
+        };
+        let deadline = Instant::now() + Duration::from_millis(10);
+        let err = lookup(slow_head, || before(deadline, |_| -> Result<String, String> { panic!("不該送出") }))
+            .unwrap_err();
+        assert!(err.contains("503") && err.contains("逾時"), "{err}");
     }
 
     #[test]
