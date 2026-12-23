@@ -1,12 +1,12 @@
-阿梓系列：[阿梓相簿](https://github.com/xupejcj6046-cmd/azu-gallery)・[阿梓音樂](https://github.com/xupejcj6046-cmd/azu-music)・阿梓看圖・[梓喵圖床](https://azu-cat.com/)・[全部作品](https://azu-cat.com/apps)
+阿梓系列：[阿梓相簿](https://github.com/xupejcj6046-cmd/azu-gallery)・[阿梓音樂](https://github.com/xupejcj6046-cmd/azu-music)・阿梓喵圖・[梓喵圖床](https://azu-cat.com/)・[全部作品](https://azu-cat.com/apps)
 
-# 阿梓看圖 AzuViewer
+# 阿梓喵圖 AzuMeow
 
-**阿梓看圖是從 Oculante 改來的**（MIT 授權，原作者 © Johann Woelper，授權全文見 [LICENSE](LICENSE)）。zhtw.7 起改名，之前叫「Oculante 繁體中文改良版（表情改）」。
+**阿梓喵圖是從 Oculante 改來的**（MIT 授權，原作者 © Johann Woelper，授權全文見 [LICENSE](LICENSE)）。zhtw.7 叫「阿梓看圖」，更早叫「Oculante 繁體中文改良版（表情改）」。
 
 這是 [woelper/oculante](https://github.com/woelper/oculante) 的非官方分支，以官方 1.0.0-rc.4（`oculante-next` b4ba8c1）為底，加上繁體中文介面和幾項好用的改良。跟原作者沒有關係，問題請回報在這個倉庫，不要找原作者。
 
-**下載**：到本倉庫的 [Releases](../../releases) 下載 `AzuViewer.exe`（Windows 64 位元，免安裝，直接執行；zhtw.6 以前叫 `oculante.exe`）。設定檔還是放在原本的 `oculante` 資料夾，舊版設定照用。
+**下載**：到本倉庫的 [Releases](../../releases) 下載 `AzuMeow.exe`（Windows 64 位元，免安裝，直接執行；zhtw.7 叫 `AzuViewer.exe`，zhtw.6 以前叫 `oculante.exe`）。設定檔還是放在原本的 `oculante` 資料夾，舊版設定照用。
 
 ## 改了什麼
 
@@ -31,6 +31,7 @@
 - **動圖重播、重複**（zhtw.6）：開動圖時控制列多「重播」和「重複」兩個按鈕（Shift+Home 重播、Shift+L 切換重複）；沒切過就照檔案本身的播放次數。
 - **有新版提示**（zhtw.6）：開程式後在背景查這個倉庫的 Releases（每天最多一次、最多等 5 秒，不拖慢開圖），有新版時「更多」右上角出現小點，選單第一項「有新版 x.y.z」點了開下載頁。只提示，不會自動下載或安裝；「偏好設定 → 新版」可以關掉，也可以按「現在檢查」。
 - **改名阿梓看圖**（zhtw.7）：視窗標題、偏好設定、Windows「開啟檔案」清單都顯示「阿梓看圖」，下載檔改叫 `AzuViewer.exe`。設定檔資料夾、查新版連的倉庫都沒改。
+- **再改名阿梓喵圖**：視窗標題、偏好設定、Windows「開啟檔案」清單改顯示「阿梓喵圖」，下載檔改叫 `AzuMeow.exe`。設定檔資料夾、查新版連的倉庫一樣沒改，舊版照樣查得到新版。
 
 **隱私**：除了上面的查新版，這個版本不會自己連網。查新版只連 GitHub（`api.github.com`，問這個倉庫的 Release 清單），不送出任何圖片、檔名或設定；GitHub 會看到一般連線都有的 IP 位址。
 

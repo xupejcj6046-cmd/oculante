@@ -31,7 +31,7 @@ fn main() -> eframe::Result<()> {
     builder.init();
 
     let args: Vec<String> = std::env::args().filter(|a| !a.contains("psn_")).collect();
-    let mut matches = Command::new("AzuViewer")
+    let mut matches = Command::new("AzuMeow")
         .arg(Arg::new("INPUT").help("Display this image").num_args(1..))
         .arg(
             Arg::new("l")

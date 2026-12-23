@@ -78,7 +78,7 @@ fn layout(exe: &str) -> Result<Plan> {
         "快速瀏覽、裁切與編輯圖片",
     );
     put(&capabilities, "ApplicationIcon", &icon);
-    put(&prog, "", "阿梓看圖 圖片");
+    put(&prog, "", &format!("{} 圖片", crate::utils::APP_NAME));
     put(&format!(r"{prog}\DefaultIcon"), "", &icon);
     put(
         &format!(r"{prog}\shell\open\command"),

@@ -72,9 +72,9 @@ fn main() {
         let mut res = winres::WindowsResource::new();
         res.set_icon("res/icons/icon.ico");
         // Windows「開啟檔案」清單和工作管理員顯示的名稱
-        res.set("FileDescription", "阿梓看圖");
-        res.set("ProductName", "阿梓看圖 AzuViewer");
-        res.set("OriginalFilename", "AzuViewer.exe");
+        res.set("FileDescription", "阿梓喵圖");
+        res.set("ProductName", "阿梓喵圖 AzuMeow");
+        res.set("OriginalFilename", "AzuMeow.exe");
         _ = res.compile();
     }
 
