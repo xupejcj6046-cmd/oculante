@@ -1412,7 +1412,7 @@ impl ImageOperation {
                         });
 
                     ui.vertical_centered_justified(|ui| {
-                        if ui.button("Reset").clicked() {
+                        if ui.button("重設").clicked() {
                             // Reset dimensions to original
                             *dimensions = geo.dimensions;
 
@@ -1498,11 +1498,11 @@ impl ImageOperation {
                             DynamicImage::ImageRgba16(p) => straighten(p, degrees),
                             DynamicImage::ImageRgb32F(p) => straighten(p, degrees),
                             DynamicImage::ImageRgba32F(p) => straighten(p, degrees),
-                            _ => bail!("This color type is unsupported: {:?}", dyn_img.color()),
+                            _ => bail!("這種色彩格式不支援這個效果：{:?}", dyn_img.color()),
                         }
                     }
                     _ => {
-                        bail!("This color type is unsupported: {:?}", dyn_img.color())
+                        bail!("這種色彩格式不支援這個效果：{:?}", dyn_img.color())
                     }
                 }
             }
@@ -1543,7 +1543,7 @@ impl ImageOperation {
                     libblur::AnisotropicRadius::new((*amt as u32).clamp(2, 254)),
                     libblur::ThreadingPolicy::Adaptive,
                 )
-                .map_err(|e| anyhow::anyhow!("Can't blur the image: {e}"))?;
+                .map_err(|e| anyhow::anyhow!("沒辦法模糊這張圖：{e}"))?;
                 if transparent {
                     unpremultiply(img);
                 }
@@ -1572,7 +1572,7 @@ impl ImageOperation {
             Self::CropPerspective { points, .. } => {
                 use imageproc::geometric_transformations::{Border, warp_into};
                 let (projection, (width, height)) = perspective(points)
-                    .context("The corners of the perspective crop are on one line")?;
+                    .context("梯形校正的四個角排成一直線了，請把角拉開一點")?;
                 // straight to the size, one resampling
                 let mut out = Pixels::<P>::new(width, height);
                 warp_into(
@@ -1624,7 +1624,7 @@ impl ImageOperation {
                 )?;
 
                 *img = Pixels::from_raw(dimensions.0, dimensions.1, dst_image.into_vec())
-                    .context("Can't create the resized image")?;
+                    .context("沒辦法產生調整大小後的圖")?;
             }
             Self::Rotate(angle) => match angle {
                 90 => *img = image::imageops::rotate90(img),
@@ -1894,7 +1894,7 @@ fn hald_clut(name: &str) -> Result<Arc<HaldClut>> {
         Some(data) => image::load_from_memory(data),
         None => image::open(name),
     }
-    .with_context(|| format!("Can't load the LUT {name}"))?;
+    .with_context(|| format!("讀不到色彩對照表（LUT）{name}"))?;
     let lut = Arc::new(HaldClut::new(image.into_rgb8())?);
     let mut cache = HALD_CLUTS.lock().unwrap_or_else(|e| e.into_inner());
     if cache.len() >= 4 {
@@ -2351,7 +2351,7 @@ pub fn process_pixels(dynimage: &mut DynamicImage, operators: &Vec<ImageOperatio
             |p, px| px.copy_from_slice(p.as_slice()),
         ),
         _ => {
-            bail!("Pixel operators are not yet supported for this image type.");
+            bail!("這種圖片格式還不能用這些調色效果");
         }
     }
     match problem {

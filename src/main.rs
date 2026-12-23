@@ -92,7 +92,7 @@ fn main() -> eframe::Result<()> {
     if let Some(port) = matches.get_one::<String>("l")
         && let Ok(p) = port.parse::<i32>()
     {
-        state.send_message_info(&format!("Listening on {p}"));
+        state.send_message_info(&format!("正在接收連接埠 {p} 傳來的圖片"));
         oculante::net::recv(p, state.texture_channel.0.clone());
         state.current_path = Some(PathBuf::from(format!("network port {p}")));
         state.network_mode = true;
@@ -181,6 +181,8 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| {
             oculante::early_window::done();
+            // 標題列、工作列用 exe 裡的多尺寸圖示，小尺寸才不會是大圖縮成的一團
+            oculante::window_icon::use_exe_icon_on_this_thread();
             Ok(Box::new(app.attach_window(&cc.egui_ctx)))
         }),
     );

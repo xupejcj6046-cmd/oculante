@@ -6,6 +6,8 @@ pub(crate) mod comparelist;
 pub(crate) mod desktop_theme;
 #[cfg(windows)]
 pub mod early_window;
+#[cfg(windows)]
+pub mod window_icon;
 pub(crate) mod glow_renderer;
 pub mod image_editing;
 pub mod image_loader;

@@ -1558,7 +1558,7 @@ pub fn toggle_zen_mode(state: &mut OculanteState, ctx: &egui::Context) {
     state.persistent_settings.zen_mode = !state.persistent_settings.zen_mode;
     if state.persistent_settings.zen_mode && state.persistent_settings.show_zen_mode_notification {
         _ = state.message_channel.0.send(Message::Info(format!(
-            "Zen mode on. Press '{}' to toggle.",
+            "已開專注模式，按「{}」可以切換",
             lookup(&state.persistent_settings.shortcuts, &InputEvent::ZenMode)
         )));
     }
@@ -1646,15 +1646,17 @@ pub fn with_exif(p: &Path, exif: Option<Bytes>) -> Result<Option<Vec<u8>>> {
 }
 
 pub fn clipboard_to_image() -> Result<DynamicImage> {
-    let clipboard = &mut Clipboard::new()?;
+    let clipboard = &mut Clipboard::new().map_err(|e| anyhow::anyhow!("打不開剪貼簿（{e}）"))?;
 
-    let imagedata = clipboard.get_image()?;
+    let imagedata = clipboard
+        .get_image()
+        .map_err(|e| anyhow::anyhow!("剪貼簿裡沒有圖片（{e}）"))?;
     let image = image::RgbaImage::from_raw(
         imagedata.width as u32,
         imagedata.height as u32,
         (imagedata.bytes).to_vec(),
     )
-    .context("Can't decode RgbaImage")?;
+    .context("剪貼簿裡的圖片讀不出來")?;
 
     Ok(DynamicImage::ImageRgba8(image))
 }

@@ -127,9 +127,9 @@ fn loaded_as(img_location: &Path, message_sender: Option<&Sender<Message>>) -> S
                 info!("Extension {extension} skipped check.")
             } else {
                 message_sender.map(|s| {
-                    s.send(Message::Warning(format!(
-                        "Extension mismatch. This image is loaded as {}",
-                        fmt.extension()
+                    s.send(Message::Warning(extension_mismatch_message(
+                        &extension,
+                        fmt.extension(),
                     )))
                 });
                 extension = fmt.extension().into()
@@ -139,6 +139,21 @@ fn loaded_as(img_location: &Path, message_sender: Option<&Sender<Message>>) -> S
         error!("Can't determine image type")
     }
     extension
+}
+
+/// 副檔名和內容不符時的提示，例如寫 .jpg、內容其實是 WebP
+fn extension_mismatch_message(extension: &str, detected: &str) -> String {
+    let named = |e: &str| match e.to_lowercase().as_str() {
+        "jpg" | "jpeg" => "JPEG".to_string(),
+        "webp" => "WebP".to_string(),
+        other => other.to_uppercase(),
+    };
+    let (written, actual) = (named(extension), named(detected));
+    if extension.is_empty() {
+        format!("檔名沒有副檔名：這張其實是 {actual} 圖片，已照 {actual} 開啟")
+    } else {
+        format!("副檔名和內容不符：副檔名寫 {written}，這張其實是 {actual} 圖片，已照 {actual} 開啟")
+    }
 }
 
 /// Decodes one of the images of a file as the format it is loaded as
@@ -466,7 +481,7 @@ fn decode_item(
                         warn!("{e:#}");
                         if let Some(s) = &message_sender {
                             _ = s.send(Message::warn(&format!(
-                                "This animation can't be played, showing its still image instead ({e:#})"
+                                "這個動圖播不了，改顯示它的靜止畫面（{e:#}）"
                             )));
                         }
                         open()?
@@ -1465,6 +1480,30 @@ fn load_jpeg_turbojpeg(img_location: &Path) -> Result<DynamicImage> {
 
 #[cfg(test)]
 mod tests {
+    /// 副檔名寫 .jpg、內容是 WebP：照 WebP 開，提示是中文
+    #[test]
+    fn ci_extension_mismatch_is_told_in_chinese() {
+        let dir = std::env::temp_dir().join(format!("oculante_mismatch_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("其實是webp.jpg");
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([200, 30, 30, 255]))
+            .save_with_format(&path, image::ImageFormat::WebP)
+            .unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        assert_eq!(super::loaded_as(&path, Some(&sender)), "webp");
+        let message = receiver.try_recv().unwrap();
+        assert!(
+            matches!(&message, crate::appstate::Message::Warning(m)
+                if m == "副檔名和內容不符：副檔名寫 JPEG，這張其實是 WebP 圖片，已照 WebP 開啟"),
+            "{message:?}"
+        );
+        assert_eq!(
+            super::extension_mismatch_message("", "png"),
+            "檔名沒有副檔名：這張其實是 PNG 圖片，已照 PNG 開啟"
+        );
+        _ = std::fs::remove_dir_all(dir);
+    }
+
     /// The tiled photo of M31 in #683 has 416 megapixels, heic-rs stops at 256 by default
     #[cfg(feature = "heif_native")]
     #[test]
