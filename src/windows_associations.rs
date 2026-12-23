@@ -16,6 +16,14 @@ use windows_sys::Win32::UI::Shell::*;
 const ID: &str = "Oculante.Focus";
 const PROG: &str = "Oculante.Focus.Image.1";
 const ROOT: &str = r"Software\Oculante.Focus";
+/// 圖片檔的圖示：Windows 內建的一般圖片圖示
+const FILE_ICON: &str = r"%SystemRoot%\System32\imageres.dll,-72";
+/// 舊版登記的程式名稱和圖片類型名稱（zhtw.6 以前、zhtw.7）。換新版後，這些舊值還是
+/// 算本工具寫的，可以照常重新登記或移除，不會被當成別的程式的登記。
+const OLD_NAMES: &[(&str, &str)] = &[
+    ("Oculante 看圖", "Oculante 圖片"),
+    ("阿梓看圖", "阿梓看圖 圖片"),
+];
 const APPS: &str = r"Software\RegisteredApplications";
 const CLASSES: &str = r"Software\Classes";
 const TYPES: &[&str] = &[
@@ -41,6 +49,10 @@ impl Value {
             wide(s).into_iter().flat_map(u16::to_le_bytes).collect(),
         )
     }
+    /// 含 %SystemRoot% 這類變數的字串，Windows 讀的時候才展開
+    fn expand(s: &str) -> Self {
+        Self(REG_EXPAND_SZ, Self::text(s).1)
+    }
     fn string(&self) -> Result<String> {
         ensure!(
             self.0 == REG_SZ && self.1.len().is_multiple_of(2) && self.1.ends_with(&[0, 0]),
@@ -55,7 +67,27 @@ impl Value {
 }
 type Field = (String, String);
 type Plan = BTreeMap<Field, Value>;
+/// 這一版要寫的登記
 fn layout(exe: &str) -> Result<Plan> {
+    let type_name = format!("{} 圖片", crate::utils::APP_NAME);
+    layout_as(exe, crate::utils::APP_NAME, &type_name, Value::expand(FILE_ICON))
+}
+/// 這個路徑可能由各版寫下的登記：舊名稱、zhtw.7 以前圖片檔用程式圖示
+fn known(exe: &str) -> Result<Vec<Plan>> {
+    let exe_icon = Value::text(&format!("\"{exe}\",0"));
+    let mut plans = vec![layout(exe)?];
+    let type_name = format!("{} 圖片", crate::utils::APP_NAME);
+    for (name, kind) in [(crate::utils::APP_NAME, type_name.as_str())]
+        .into_iter()
+        .chain(OLD_NAMES.iter().copied())
+    {
+        for icon in [Value::expand(FILE_ICON), exe_icon.clone()] {
+            plans.push(layout_as(exe, name, kind, icon)?);
+        }
+    }
+    Ok(plans)
+}
+fn layout_as(exe: &str, name: &str, type_name: &str, file_icon: Value) -> Result<Plan> {
     ensure!(
         std::path::Path::new(exe).is_absolute()
             && !exe.contains(['"', '\0'])
@@ -71,15 +103,14 @@ fn layout(exe: &str) -> Result<Plan> {
     };
     put(ROOT, "ViewerPath", exe);
     put(APPS, ID, &capabilities);
-    put(&capabilities, "ApplicationName", crate::utils::APP_NAME);
+    put(&capabilities, "ApplicationName", name);
     put(
         &capabilities,
         "ApplicationDescription",
         "快速瀏覽、裁切與編輯圖片",
     );
     put(&capabilities, "ApplicationIcon", &icon);
-    put(&prog, "", &format!("{} 圖片", crate::utils::APP_NAME));
-    put(&format!(r"{prog}\DefaultIcon"), "", &icon);
+    put(&prog, "", type_name);
     put(
         &format!(r"{prog}\shell\open\command"),
         "",
@@ -92,6 +123,8 @@ fn layout(exe: &str) -> Result<Plan> {
             PROG,
         );
     }
+    // 圖片檔用 Windows 一般的圖片圖示，不用程式圖示（插畫縮成檔案圖示看不清楚）
+    items.insert((format!(r"{prog}\DefaultIcon"), String::new()), file_icon);
     for ext in formats() {
         items.insert(
             (
@@ -273,11 +306,8 @@ impl Registry {
         if existing.is_none() && exe.is_none() {
             return Ok(false);
         }
-        let old = existing
-            .as_deref()
-            .map(layout)
-            .transpose()?
-            .unwrap_or_default();
+        let olds = existing.as_deref().map(known).transpose()?.unwrap_or_default();
+        let old = olds.first().cloned().unwrap_or_default();
         let new = exe.map(layout).transpose()?.unwrap_or_default();
         if exe.is_none() {
             for ext in formats() {
@@ -292,7 +322,7 @@ impl Registry {
         for key in plan.keys() {
             let current = self.get(key)?;
             ensure!(
-                current.is_none() || current.as_ref() == old.get(key),
+                current.is_none() || olds.iter().any(|o| current.as_ref() == o.get(key)),
                 "已有不同的 Windows 登記，已保留原設定。"
             );
             if current.as_ref() != new.get(key) {
@@ -505,6 +535,19 @@ mod tests {
                 .unwrap(),
             format!(r#""{EXE}" "%1""#)
         );
+        // 圖片檔用一般的圖片圖示，程式本身才用 exe 的圖示
+        let text = |key: String, name: &str| plan[&(key, name.to_owned())].string().unwrap();
+        assert_eq!(
+            plan[&(format!(r"{CLASSES}\{PROG}\DefaultIcon"), String::new())],
+            Value(
+                REG_EXPAND_SZ,
+                Value::text(r"%SystemRoot%\System32\imageres.dll,-72").1
+            )
+        );
+        assert_eq!(
+            text(format!(r"{ROOT}\Capabilities"), "ApplicationIcon"),
+            format!(r#""{EXE}",0"#)
+        );
         assert!(plan.keys().all(|(path, _)| !path.contains("UserChoice")));
         assert!(formats().all(|e| crate::utils::SUPPORTED_EXTENSIONS.contains(&e)));
         assert!(layout("invalid.exe").is_err());
@@ -574,6 +617,36 @@ mod tests {
             assert_eq!(r.get(k).unwrap(), Some(Value::text("untouched")));
         }
         assert_eq!(r.get(&choice).unwrap(), Some(Value::text("Foreign")));
+    }
+    /// zhtw.7 以前登記的（舊名稱、圖片檔用程式圖示）換新版後照樣能重新登記、移除
+    #[test]
+    fn older_registrations_update_and_reset() {
+        let old_exe = r"D:\工具\AzuViewer.exe";
+        let exe_icon = Value::text(&format!("\"{old_exe}\",0"));
+        for (name, kind) in OLD_NAMES.iter().copied() {
+            for reset in [false, true] {
+                let r = isolated();
+                for (key, val) in layout_as(old_exe, name, kind, exe_icon.clone()).unwrap() {
+                    r.set(&key, Some(&val)).unwrap();
+                }
+                if reset {
+                    assert!(r.change(None).unwrap(), "{name}");
+                    check(&r, None);
+                } else {
+                    assert!(r.change(Some(EXE)).unwrap(), "{name}");
+                    check(&r, Some(EXE));
+                }
+            }
+        }
+        // 舊版的值以外，被別的程式改過的還是不動
+        let r = isolated();
+        for (key, val) in layout_as(old_exe, "阿梓看圖", "阿梓看圖 圖片", exe_icon).unwrap() {
+            r.set(&key, Some(&val)).unwrap();
+        }
+        let kind = (format!(r"{CLASSES}\{PROG}"), String::new());
+        r.set(&kind, Some(&Value::text("別的程式"))).unwrap();
+        assert!(r.change(Some(EXE)).is_err());
+        assert_eq!(r.get(&kind).unwrap(), Some(Value::text("別的程式")));
     }
     #[test]
     fn refuse_conflicting_registration() {

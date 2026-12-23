@@ -8,7 +8,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
 /// 這一版的編號，tag 是 `v{Cargo 版本}-zhtw.{FORK_BUILD}`。發新版時要跟著改。
-pub const FORK_BUILD: u32 = 7;
+pub const FORK_BUILD: u32 = 8;
 /// 只查自己的公開分支，不查原作者的倉庫
 pub const RELEASES_API: &str =
     "https://api.github.com/repos/xupejcj6046-cmd/oculante/releases?per_page=100";

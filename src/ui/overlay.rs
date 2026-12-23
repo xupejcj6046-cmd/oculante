@@ -243,20 +243,20 @@ impl Overlay {
         let popup = Popup::is_any_open(ctx);
         // 滑鼠離開視窗的那一幀 interact_pos 還留著舊位置，會把控制列卡在畫面上，要用 latest_pos。
         // 換圖、縮放的按鍵和滾輪只出短訊息，不叫出整條控制列蓋住圖。Tab 才是要操作按鈕。
-        let (pointer, pressed, down, moved) = ctx.input(|i| {
+        let (pointer, pressed, down, pointer_moved, tab) = ctx.input(|i| {
             (
                 i.pointer.latest_pos(),
                 i.pointer.any_pressed(),
                 i.pointer.any_down(),
+                i.events.iter().any(|e| matches!(e, Event::PointerMoved(_))),
                 i.events.iter().any(|e| {
                     matches!(
                         e,
-                        Event::PointerMoved(_)
-                            | Event::Key {
-                                key: Key::Tab,
-                                pressed: true,
-                                ..
-                            }
+                        Event::Key {
+                            key: Key::Tab,
+                            pressed: true,
+                            ..
+                        }
                     )
                 }),
             )
@@ -264,6 +264,8 @@ impl Overlay {
         let hovered = pointer.is_some_and(|p| over(ctx, s, canvas, p));
         // 滑鼠移出視窗（latest_pos 變成 None）或移出圖片區，控制列馬上淡出
         let inside = hovered || pointer.is_some_and(|p| canvas.contains(p));
+        // 在資訊、編輯面板上移動滑鼠不叫出控制列，在圖片區或控制列上移動才算
+        let moved = tab || (pointer_moved && inside);
         let left = std::mem::replace(&mut self.inside, inside) && !inside;
         if pressed {
             self.canvas_press =
@@ -753,6 +755,15 @@ mod tests {
 
     /// 開圖、等控制列淡出，再送一幀事件，回傳那一幀和 2 秒後的透明度
     fn after(state: &mut OculanteState, events: Vec<Vec<Event>>) -> (f32, f32, Overlay) {
+        after_in(state, Rect::from_min_size(Pos2::ZERO, vec2(720., 480.)), events)
+    }
+
+    /// 圖片區是 `canvas`，視窗其他地方當作資訊、編輯面板
+    fn after_in(
+        state: &mut OculanteState,
+        canvas: Rect,
+        events: Vec<Vec<Event>>,
+    ) -> (f32, f32, Overlay) {
         let ctx = Context::default();
         state.persistent_settings = Default::default();
         state.current_image = Some(std::sync::Arc::new(image::DynamicImage::new_rgba8(2, 2)));
@@ -767,7 +778,7 @@ mod tests {
                 ..Default::default()
             };
             let mut output = ctx.run_ui(input, |ui| {
-                bar.show(ui.ctx(), state, screen);
+                bar.show(ui.ctx(), state, canvas);
             });
             output.textures_delta.clear();
         };
@@ -816,6 +827,25 @@ mod tests {
         frames.extend(std::iter::repeat_n(vec![], 24));
         let (after_a_second, _, _) = after(&mut s, frames);
         assert_eq!(after_a_second, 0.);
+    }
+
+    /// 移到資訊面板後繼續移動滑鼠，控制列也不會又跑出來
+    #[test]
+    fn moving_over_a_side_panel_keeps_the_bar_away() {
+        let mut s = OculanteState::default();
+        let canvas = Rect::from_min_size(Pos2::ZERO, vec2(480., 480.));
+        let panel = |y| Event::PointerMoved(pos2(600., y));
+        let mut frames = vec![vec![Event::PointerMoved(pos2(240., 120.))]];
+        frames.extend((0..8).map(|i| vec![panel(100. + i as f32 * 10.)]));
+        let (shown, _, _) = after_in(&mut s, canvas, frames);
+        assert_eq!(shown, 0.);
+        // 回到圖片區一動就出來
+        let (back, _, _) = after_in(
+            &mut s,
+            canvas,
+            vec![vec![panel(100.)], vec![Event::PointerMoved(pos2(240., 120.))]],
+        );
+        assert_eq!(back, 1.);
     }
 
     #[test]
