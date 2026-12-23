@@ -249,8 +249,55 @@ pub fn startup_placement(_inner: (u32, u32), _decorations: bool) -> Option<Place
     None
 }
 
+/// 給 eframe 的視窗圖示。
+///
+/// Windows：給空的圖示。eframe 收到空圖示就不會每一格都把自己的圖示蓋上去
+/// （沒給的話它會蓋上 egui 預設圖示），標題列和工作列改由 `window_icon`
+/// 從 exe 拿多尺寸圖示，小尺寸才會用裁過的那張。
+/// 其他系統：用 `res/icons/icon.ico` 裡最大的那張。
+pub fn app_icon() -> egui::IconData {
+    if cfg!(windows) {
+        return egui::IconData::default();
+    }
+    image::load_from_memory_with_format(
+        include_bytes!("../res/icons/icon.ico"),
+        image::ImageFormat::Ico,
+    )
+    .map(|img| {
+        let rgba = img.into_rgba8();
+        egui::IconData {
+            width: rgba.width(),
+            height: rgba.height(),
+            rgba: rgba.into_raw(),
+        }
+    })
+    .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
+    /// Windows 上 eframe 不能拿到圖示，不然會蓋掉 exe 的多尺寸圖示
+    #[test]
+    fn eframe_gets_no_icon_on_windows() {
+        let icon = super::app_icon();
+        if cfg!(windows) {
+            assert!(icon.is_empty());
+        } else {
+            assert_eq!((icon.width, icon.height), (256, 256));
+        }
+    }
+
+    /// 其他系統用的 ico 要讀得出來，而且是最大的 256 那張
+    #[test]
+    fn ci_icon_file_can_be_read() {
+        let img = image::load_from_memory_with_format(
+            include_bytes!("../res/icons/icon.ico"),
+            image::ImageFormat::Ico,
+        )
+        .unwrap();
+        assert_eq!((img.width(), img.height()), (256, 256));
+    }
+
     use super::fit_rect;
     use egui::{Rect, pos2, vec2};
 

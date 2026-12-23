@@ -218,7 +218,8 @@ const FILES: [Action; 3] = [Open, Prev, Next];
 const WINDOW: [Action; 1] = [Full];
 const VIEW: [Action; 5] = [Fit, Smaller, Actual, Larger, Info];
 const EDIT: [Action; 1] = [Edit];
-/// 收起來時，「更多」選單裡有「釘選控制列」可以勾
+/// 收起來時，「更多」選單裡有「釘選控制列」可以勾（只有測試拿來核對）
+#[cfg(test)]
 const PIN: [Action; 1] = [Pin];
 
 pub(super) fn percent(scale: f32) -> String {

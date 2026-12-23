@@ -112,19 +112,6 @@ fn main() -> eframe::Result<()> {
     #[cfg(windows)]
     let app = OculanteApp::new(state).prepare_fonts();
 
-    // Load application icon from embedded ICO
-    let icon = {
-        let icon_data = include_bytes!("../res/icons/icon.ico");
-        image::load_from_memory(icon_data).ok().map(|img| {
-            let rgba = img.into_rgba8();
-            egui::IconData {
-                width: rgba.width(),
-                height: rgba.height(),
-                rgba: rgba.into_raw(),
-            }
-        })
-    };
-
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size(inner_size)
         .with_min_inner_size([
@@ -135,9 +122,7 @@ fn main() -> eframe::Result<()> {
         .with_decorations(ws.decorations)
         .with_maximized(ws.maximized);
 
-    if let Some(icon) = icon {
-        viewport = viewport.with_icon(Arc::new(icon));
-    }
+    viewport = viewport.with_icon(Arc::new(oculante::window_config::app_icon()));
     if let Some(placement) = placement {
         viewport = viewport.with_position(placement.position);
     }
