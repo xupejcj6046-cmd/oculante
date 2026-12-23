@@ -33,7 +33,7 @@
 - **改名阿梓看圖**（zhtw.7）：視窗標題、偏好設定、Windows「開啟檔案」清單都顯示「阿梓看圖」，下載檔改叫 `AzuViewer.exe`。設定檔資料夾、查新版連的倉庫都沒改。
 - **再改名阿梓喵圖**（zhtw.8）：視窗標題、偏好設定、Windows「開啟檔案」清單改顯示「阿梓喵圖」，下載檔改叫 `AzuMeow.exe`。設定檔資料夾、查新版連的倉庫一樣沒改，舊版照樣查得到新版。
 
-**隱私**：除了上面的查新版，這個版本不會自己連網。查新版只連 GitHub（`api.github.com`，問這個倉庫的 Release 清單），不送出任何圖片、檔名或設定；GitHub 會看到一般連線都有的 IP 位址。
+**隱私**：除了上面的查新版，這個版本不會自己連網。查新版只連 GitHub：先讀這個倉庫 `releases/latest` 跳轉到哪一版（只讀回應標頭，不載網頁），讀不懂才改問 `api.github.com` 的 Release 清單；不送出任何圖片、檔名或設定，GitHub 會看到一般連線都有的 IP 位址。
 
 每項修改的原因和放棄的做法寫在 [決策紀錄.md](決策紀錄.md)。
 
@@ -282,7 +282,7 @@ Oculante does in no way collect or send anonymous or non-anonynmous user data or
 Apart from the update check of this fork (see the note below), there is only one instance where oculante interacts with the network, and it never happens without being triggered by the user:
 - Listening for incoming images on a custom port (must be set on command line)
 
-（繁中改良版另外會在開啟時查新版：每天最多一次連 GitHub 問這個倉庫的 Release 清單，可在偏好設定關掉，見上方「隱私」。This fork also checks GitHub for a newer release of this fork at most once a day; it can be turned off in the settings.）
+（繁中改良版另外會在開啟時查新版：每天最多一次連 GitHub 問這個倉庫的最新版，可在偏好設定關掉，見上方「隱私」。This fork also checks GitHub for a newer release of this fork at most once a day; it can be turned off in the settings.）
 
 Links in the app, like the one to the project page, open in your browser when you click them.
 

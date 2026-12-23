@@ -1,8 +1,9 @@
 //! 開啟時查公開倉庫有沒有新版。只提示、不下載不安裝。
 //!
 //! 每天最多查一次，在背景執行，最多等 5 秒，查不到就算了，不影響開圖。
-//! 這個分支的 Release 都標成「預先發行版」，`releases/latest` 會回 404，
-//! 所以改讀 Release 清單，自己挑版本最新的那個。
+//! 先讀 `releases/latest` 跳轉到哪個 tag（只讀回應標頭，不跟著跳），不用 GitHub API：
+//! 沒登入的 API 每個 IP 每小時只能查 60 次，同一個網路的人多就會查不到。
+//! 跳轉看不懂（例如沒有標成 Latest 的 Release）才改讀 API 的 Release 清單，自己挑最新的。
 
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
@@ -12,7 +13,11 @@ pub const FORK_BUILD: u32 = 8;
 /// 只查自己的公開分支，不查原作者的倉庫
 pub const RELEASES_API: &str =
     "https://api.github.com/repos/xupejcj6046-cmd/oculante/releases?per_page=100";
+/// 最新版（標成 Latest 的 Release）的網址，GitHub 會跳轉到 `releases/tag/{tag}`
+pub const LATEST_PAGE: &str = "https://github.com/xupejcj6046-cmd/oculante/releases/latest";
 const RELEASE_PAGE: &str = "https://github.com/xupejcj6046-cmd/oculante/releases/tag/";
+/// 跳轉網址也可能只寫路徑
+const RELEASE_PATH: &str = "/xupejcj6046-cmd/oculante/releases/tag/";
 /// 兩次查詢至少隔一天
 pub const CHECK_INTERVAL_SECS: i64 = 24 * 60 * 60;
 /// 整個查詢最多等多久
@@ -106,6 +111,52 @@ pub fn newest_release(body: &str) -> Result<Option<Release>, String> {
     Ok(best)
 }
 
+/// 從 `releases/latest` 的回應讀出最新版：要是跳轉，而且跳到這個倉庫的某個 tag 頁
+pub fn release_from_redirect(status: u32, location: Option<&str>) -> Result<Release, String> {
+    if !matches!(status, 301 | 302 | 303 | 307 | 308) {
+        return Err(format!("GitHub 回 HTTP {status}，不是跳轉"));
+    }
+    let location = location
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .ok_or("跳轉沒有網址")?;
+    let tag = location
+        .strip_prefix(RELEASE_PAGE)
+        .or_else(|| location.strip_prefix(RELEASE_PATH))
+        .ok_or_else(|| format!("跳到別的地方：{location}"))?;
+    // tag 只會有英數字、點和減號；帶 ? # % / 的都不認
+    if tag.is_empty()
+        || !tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    {
+        return Err(format!("跳轉網址的 tag 看不懂：{tag}"));
+    }
+    let version = parse_tag(tag).ok_or_else(|| format!("tag 格式不對：{tag}"))?;
+    Ok(Release {
+        version,
+        tag: tag.to_string(),
+    })
+}
+
+/// 查最新版：先讀跳轉（`head` 回傳狀態碼和 Location）。連不上就算失敗，隔天再查；
+/// 有回應但看不懂才改讀 API 的清單（`api` 回傳清單內容）
+pub fn lookup(
+    head: impl FnOnce() -> Result<(u32, Option<String>), String>,
+    api: impl FnOnce() -> Result<String, String>,
+) -> Result<Option<Release>, String> {
+    let (status, location) = head()?;
+    match release_from_redirect(status, location.as_deref()) {
+        Ok(release) => Ok(Some(release)),
+        Err(why) => {
+            log::info!("查新版：{why}，改讀 Release 清單");
+            api()
+                .and_then(|body| newest_release(&body))
+                .map_err(|e| format!("{why}；改讀 Release 清單也失敗：{e}"))
+        }
+    }
+}
+
 /// 該不該查：有開設定、而且離上次超過一天（時鐘被調回去也重查）
 pub fn due(enabled: bool, now: i64, last_check: i64) -> bool {
     enabled && (now - last_check >= CHECK_INTERVAL_SECS || now < last_check)
@@ -137,20 +188,26 @@ pub enum Outcome {
     Cancelled,
 }
 
-/// 呼叫 `fetch`，最多等 `timeout`。逾時就不等了，`fetch` 自己在背景收尾
+/// 呼叫 `fetch` 拿 Release 清單，最多等 `timeout`（測試用，程式裡改用 `lookup`）
+#[cfg(test)]
 pub fn run_check<F>(fetch: F, timeout: Duration) -> Outcome
 where
     F: FnOnce() -> Result<String, String> + Send + 'static,
 {
+    run_lookup(move || fetch().and_then(|body| newest_release(&body)), timeout)
+}
+
+/// 呼叫 `find` 查最新版，最多等 `timeout`。逾時就不等了，`find` 自己在背景收尾
+pub fn run_lookup<F>(find: F, timeout: Duration) -> Outcome
+where
+    F: FnOnce() -> Result<Option<Release>, String> + Send + 'static,
+{
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        _ = tx.send(fetch());
+        _ = tx.send(find());
     });
     match rx.recv_timeout(timeout) {
-        Ok(Ok(body)) => match newest_release(&body) {
-            Ok(r) => Outcome::Checked(r),
-            Err(e) => Outcome::Failed(e),
-        },
+        Ok(Ok(release)) => Outcome::Checked(release),
         Ok(Err(e)) => Outcome::Failed(e),
         Err(mpsc::RecvTimeoutError::Timeout) => Outcome::Failed("逾時".into()),
         Err(mpsc::RecvTimeoutError::Disconnected) => Outcome::Failed("查詢中斷".into()),
@@ -214,7 +271,10 @@ pub fn spawn(
         let outcome = if cancel.load(std::sync::atomic::Ordering::Relaxed) {
             Outcome::Cancelled
         } else {
-            run_check(|| fetch(RELEASES_API, TIMEOUT), TIMEOUT)
+            run_lookup(
+                || lookup(|| head(LATEST_PAGE, TIMEOUT), || fetch(RELEASES_API, TIMEOUT)),
+                TIMEOUT,
+            )
         };
         log::info!("查新版：{outcome:?}");
         _ = tx.send(outcome);
@@ -231,6 +291,17 @@ pub fn fetch(url: &str, timeout: Duration) -> Result<String, String> {
 
 #[cfg(not(windows))]
 pub fn fetch(_url: &str, _timeout: Duration) -> Result<String, String> {
+    Err("這個系統沒有查新版".into())
+}
+
+/// 只讀一個網址的回應標頭：狀態碼和跳轉網址（Location），不跟著跳轉、不讀內容
+#[cfg(windows)]
+pub fn head(url: &str, timeout: Duration) -> Result<(u32, Option<String>), String> {
+    winhttp::head(url, timeout)
+}
+
+#[cfg(not(windows))]
+pub fn head(_url: &str, _timeout: Duration) -> Result<(u32, Option<String>), String> {
     Err("這個系統沒有查新版".into())
 }
 
@@ -289,7 +360,22 @@ mod winhttp {
         Some((secure, host.to_string(), port, path.to_string()))
     }
 
-    pub fn get(url: &str, timeout: Duration) -> Result<String, String> {
+    /// 送出的請求。三個代號要一起留著請求才能用；先關請求、再關連線和工作階段
+    struct Opened {
+        request: Handle,
+        _connect: Handle,
+        _session: Handle,
+        status: u32,
+    }
+
+    /// 送出請求、等到回應標頭。`follow` 是 false 就不跟著跳轉，拿到的是跳轉本身
+    fn open(
+        url: &str,
+        timeout: Duration,
+        method: &str,
+        headers: &str,
+        follow: bool,
+    ) -> Result<Opened, String> {
         let (secure, host, port, path) = split_url(url).ok_or("網址格式不對")?;
         let ms = timeout.as_millis().clamp(1, i32::MAX as u128) as i32;
         unsafe {
@@ -310,7 +396,7 @@ mod winhttp {
             if connect.0.is_null() {
                 return Err(last_error("連線"));
             }
-            let verb = wide("GET");
+            let verb = wide(method);
             let path_w = wide(&path);
             let request = Handle(WinHttpOpenRequest(
                 connect.0,
@@ -332,19 +418,33 @@ mod winhttp {
                 (&wait as *const u32).cast(),
                 std::mem::size_of::<u32>() as u32,
             );
-            let headers = wide(
-                "Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n",
-            );
-            if WinHttpSendRequest(
-                request.0,
-                headers.as_ptr(),
-                (headers.len() - 1) as u32,
-                std::ptr::null(),
-                0,
-                0,
-                0,
-            ) == 0
-            {
+            if !follow {
+                let off: u32 = WINHTTP_DISABLE_REDIRECTS;
+                if WinHttpSetOption(
+                    request.0,
+                    WINHTTP_OPTION_DISABLE_FEATURE,
+                    (&off as *const u32).cast(),
+                    std::mem::size_of::<u32>() as u32,
+                ) == 0
+                {
+                    return Err(last_error("設定不跟著跳轉"));
+                }
+            }
+            let headers_w = wide(headers);
+            let sent = if headers.is_empty() {
+                WinHttpSendRequest(request.0, std::ptr::null(), 0, std::ptr::null(), 0, 0, 0)
+            } else {
+                WinHttpSendRequest(
+                    request.0,
+                    headers_w.as_ptr(),
+                    (headers_w.len() - 1) as u32,
+                    std::ptr::null(),
+                    0,
+                    0,
+                    0,
+                )
+            };
+            if sent == 0 {
                 return Err(last_error("送出請求"));
             }
             if WinHttpReceiveResponse(request.0, std::ptr::null_mut()) == 0 {
@@ -363,6 +463,49 @@ mod winhttp {
             {
                 return Err(last_error("讀狀態碼"));
             }
+            Ok(Opened {
+                request,
+                _connect: connect,
+                _session: session,
+                status,
+            })
+        }
+    }
+
+    /// 跳轉網址最多讀這麼長（字元數）
+    const MAX_LOCATION: usize = 2048;
+
+    pub fn head(url: &str, timeout: Duration) -> Result<(u32, Option<String>), String> {
+        let opened = open(url, timeout, "HEAD", "", false)?;
+        let mut buf = vec![0u16; MAX_LOCATION];
+        let mut size = (buf.len() * 2) as u32;
+        // SAFETY: 緩衝區和長度（位元組）照實給；沒有 Location 時回 0，不寫入
+        let found = unsafe {
+            WinHttpQueryHeaders(
+                opened.request.0,
+                WINHTTP_QUERY_LOCATION,
+                std::ptr::null(),
+                buf.as_mut_ptr().cast(),
+                &mut size,
+                std::ptr::null_mut(),
+            )
+        };
+        let location = (found != 0)
+            .then(|| String::from_utf16_lossy(&buf[..(size as usize / 2).min(buf.len())]));
+        Ok((opened.status, location))
+    }
+
+    pub fn get(url: &str, timeout: Duration) -> Result<String, String> {
+        let opened = open(
+            url,
+            timeout,
+            "GET",
+            "Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n",
+            true,
+        )?;
+        let request = &opened.request;
+        let status = opened.status;
+        unsafe {
             if status != 200 {
                 return Err(format!("GitHub 回 HTTP {status}"));
             }
@@ -550,6 +693,82 @@ mod tests {
         ));
     }
 
+    /// `releases/latest` 跳到哪個 tag 頁，就是最新版
+    #[test]
+    fn reads_the_latest_redirect() {
+        let page = "https://github.com/xupejcj6046-cmd/oculante/releases/tag/v1.0.0-rc.4-zhtw.9";
+        for status in [301, 302, 303, 307, 308] {
+            let r = release_from_redirect(status, Some(page)).unwrap();
+            assert_eq!(r.tag, "v1.0.0-rc.4-zhtw.9");
+            assert_eq!(r.version, parse_tag("v1.0.0-rc.4-zhtw.9").unwrap());
+        }
+        let relative = "/xupejcj6046-cmd/oculante/releases/tag/v1.0.0-rc.4-zhtw.9";
+        assert_eq!(release_from_redirect(302, Some(relative)).unwrap().tag, "v1.0.0-rc.4-zhtw.9");
+        assert_eq!(release_from_redirect(302, Some(&format!(" {page}\r\n"))).unwrap().tag, "v1.0.0-rc.4-zhtw.9");
+        // 網址用 tag 自己組，不用跳轉給的
+        assert_eq!(release_from_redirect(302, Some(page)).unwrap().url(), page);
+    }
+
+    /// 不是跳轉、沒有網址、跳到別處、tag 格式不對，都不算查到
+    #[test]
+    fn odd_redirects_are_not_releases() {
+        let tag_page = "https://github.com/xupejcj6046-cmd/oculante/releases/tag/";
+        for (status, location) in [
+            (200, Some(format!("{tag_page}v1.0.0-rc.4-zhtw.9"))),
+            (404, None),
+            (429, None),
+            (302, None),
+            (302, Some(String::new())),
+            (302, Some("   ".into())),
+            // 沒有標成 Latest 的 Release 時，GitHub 跳到 Release 清單
+            (302, Some("https://github.com/xupejcj6046-cmd/oculante/releases".into())),
+            (302, Some("https://github.com/woelper/oculante/releases/tag/v1.0.0-rc.4-zhtw.9".into())),
+            (302, Some("https://evil.example/xupejcj6046-cmd/oculante/releases/tag/v1.0.0-rc.4-zhtw.9".into())),
+            (302, Some("http://github.com/xupejcj6046-cmd/oculante/releases/tag/v1.0.0-rc.4-zhtw.9".into())),
+            (302, Some(tag_page.into())),
+            (302, Some(format!("{tag_page}0.9.6"))),
+            (302, Some(format!("{tag_page}v1.0"))),
+            (302, Some(format!("{tag_page}latest"))),
+            (302, Some(format!("{tag_page}v1.0.0-rc.4-zhtw.9?x=1"))),
+            (302, Some(format!("{tag_page}v1.0.0-rc.4-zhtw.9#top"))),
+            (302, Some(format!("{tag_page}v1.0.0-rc.4-zhtw.9/../x"))),
+            (302, Some(format!("{tag_page}v1.0.0-rc.4-zhtw%2E9"))),
+            (302, Some(format!("{tag_page}v1.0.0-rc.4-zhtw.９"))),
+        ] {
+            assert!(release_from_redirect(status, location.as_deref()).is_err(), "{status} {location:?}");
+        }
+    }
+
+    /// 跳轉讀得懂就不碰 API；連不上算失敗（隔天再查）；跳轉看不懂才改讀清單
+    #[test]
+    fn falls_back_to_the_list_only_when_the_redirect_is_odd() {
+        let page = format!("https://github.com/xupejcj6046-cmd/oculante/releases/tag/{}", tag(FORK_BUILD + 1));
+        let found = lookup(|| Ok((302, Some(page))), || panic!("不該查 API")).unwrap().unwrap();
+        assert_eq!(found.tag, tag(FORK_BUILD + 1));
+        assert_eq!(
+            lookup(|| Err("等回應失敗：逾時".into()), || panic!("不該查 API")),
+            Err("等回應失敗：逾時".into())
+        );
+        let list_body = list(&[(&tag(FORK_BUILD + 2), false)]);
+        let from_list = lookup(|| Ok((200, None)), move || Ok(list_body)).unwrap().unwrap();
+        assert_eq!(from_list.tag, tag(FORK_BUILD + 2));
+        let releases = "https://github.com/xupejcj6046-cmd/oculante/releases".to_string();
+        assert_eq!(lookup(|| Ok((302, Some(releases))), || Ok("[]".into())), Ok(None));
+        let both = lookup(|| Ok((429, None)), || Ok(r#"{"message":"API rate limit exceeded"}"#.into()));
+        let err = both.unwrap_err();
+        assert!(err.contains("429") && err.contains("rate limit"), "{err}");
+        // 交給 run_lookup 的結果
+        let page = format!("https://github.com/xupejcj6046-cmd/oculante/releases/tag/{}", tag(FORK_BUILD + 1));
+        match run_lookup(move || lookup(|| Ok((302, Some(page))), || Err("x".into())), TIMEOUT) {
+            Outcome::Checked(Some(r)) => assert_eq!(r.tag, tag(FORK_BUILD + 1)),
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            run_lookup(|| lookup(|| Err("連線失敗：連不上".into()), || Ok("[]".into())), TIMEOUT),
+            Outcome::Failed(_)
+        ));
+    }
+
     #[test]
     fn reservation_expires_if_the_check_never_finishes() {
         let now = 1_000_000;
@@ -643,6 +862,29 @@ mod tests {
             assert!(request.contains("Accept: application/vnd.github+json"));
         }
 
+        /// 讀跳轉只送 HEAD、不跟著跳（跟著跳就會連到關著的埠而失敗）
+        #[test]
+        fn reads_a_redirect_without_following_it() {
+            let _ports = one_at_a_time();
+            let (url, server) = serve(
+                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/followed/v9.0.0-zhtw.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            let (status, location) = super::super::head(&url, Duration::from_secs(5)).unwrap();
+            assert_eq!(status, 302);
+            assert_eq!(location.as_deref(), Some("http://127.0.0.1:1/followed/v9.0.0-zhtw.1"));
+            let request = server.join().unwrap();
+            assert!(request.starts_with("HEAD /repos/x/releases "), "{request}");
+            assert!(!request.contains("application/vnd.github+json"), "{request}");
+        }
+
+        #[test]
+        fn a_page_without_redirect_has_no_location() {
+            let _ports = one_at_a_time();
+            let (url, server) = serve("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            assert_eq!(super::super::head(&url, Duration::from_secs(5)), Ok((200, None)));
+            server.join().unwrap();
+        }
+
         #[test]
         fn http_errors_are_failures() {
             let _ports = one_at_a_time();
@@ -688,12 +930,14 @@ mod tests {
         #[ignore]
         fn live_github() {
             let _ports = one_at_a_time();
-            let outcome = super::super::run_check(
-                || fetch(super::super::RELEASES_API, super::super::TIMEOUT),
-                super::super::TIMEOUT,
-            );
+            use super::super::*;
+            let latest = head(LATEST_PAGE, TIMEOUT);
+            eprintln!("{latest:?}");
+            let (status, location) = latest.unwrap();
+            assert!(release_from_redirect(status, location.as_deref()).is_ok());
+            let outcome = run_check(|| fetch(RELEASES_API, TIMEOUT), TIMEOUT);
             eprintln!("{outcome:?}");
-            assert!(matches!(outcome, super::super::Outcome::Checked(Some(_))));
+            assert!(matches!(outcome, Outcome::Checked(Some(_))));
         }
 
         #[test]
